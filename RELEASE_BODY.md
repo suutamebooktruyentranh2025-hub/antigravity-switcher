@@ -1,24 +1,23 @@
-# Antigravity Switcher v0.1.9
+# Antigravity Switcher v0.1.10
 
-Phiên bản **v0.1.9** cho phép chọn chu kỳ tự kiểm tra hạn mức và hiện thời điểm lấy hạn mức lần cuối.
+Phiên bản **v0.1.10** giữ refresh token khỏi dòng lệnh khi ghi Keychain và nhận tài khoản đang đăng nhập bằng fingerprint.
 
 ---
 
-## Chu kỳ kiểm tra hạn mức
+## Keychain
 
-* Tự kiểm tra hạn mức mặc định **10 phút**. Trong Cài đặt có thể chọn **10, 20, …, 120 phút**. Hai cửa sổ **5H** và **Tuần** giữ nguyên.
-* Thẻ telemetry hiện đúng số phút đang chọn, ví dụ `10m`.
-* Chu kỳ mới được dùng cho lượt chờ kế tiếp. Lượt đang chờ vẫn chạy hết thời gian đã bắt đầu.
+* Khi lưu hoặc khôi phục phiên, mật khẩu đi qua stdin của `security`. Danh sách tiến trình không còn thấy refresh token.
+* Antigravity vẫn đọc được mục Keychain của phiên đang dùng.
 
-## Thời điểm lấy hạn mức
+## Nhận tài khoản đang đăng nhập
 
-* Thẻ tài khoản đang dùng, thẻ lưới và danh sách hiện giờ lấy hạn mức lần cuối. Nếu lần lấy không phải hôm nay thì kèm ngày.
-* Tài khoản chưa từng lấy hạn mức hiện **Chưa lấy hạn mức**.
-* Đã bỏ dòng **Cập nhật tự động**, vì dòng đó chỉ đếm lúc tải lại danh sách tài khoản.
+* Switcher lưu fingerprint của token trên từng tài khoản.
+* Vòng kiểm tra mỗi 15 giây so fingerprint, không đọc lại token của mọi tài khoản.
+* Tài khoản cũ được đọc Keychain một lần để tạo fingerprint.
 
 ---
 
 ## 📦 Tải về bản cài đặt (Download Installers)
 
-* **macOS (Apple Silicon M1/M2/M3/M4):** `Antigravity Switcher_0.1.9_aarch64.dmg`
-* **Windows (64-bit):** `Antigravity Switcher_0.1.9_x64-setup.exe`
+* **macOS (Apple Silicon M1/M2/M3/M4):** `Antigravity Switcher_0.1.10_aarch64.dmg`
+* **Windows (64-bit):** `Antigravity Switcher_0.1.10_x64-setup.exe`

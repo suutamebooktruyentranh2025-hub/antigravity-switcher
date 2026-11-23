@@ -1,6 +1,7 @@
 use std::cell::Cell;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::account_store::{AccountRecord, AccountStore, TokenVault};
@@ -115,16 +116,13 @@ impl TokenVault for MacTokenVault {
             "-a",
             account_id,
         ]);
-        let output = security(&[
-            "add-generic-password",
-            "-s",
+        let script = add_generic_password_script(
             "antigravity-switcher",
-            "-a",
             account_id,
-            "-w",
             refresh_token,
-            "-U",
-        ])?;
+            &["-U"],
+        )?;
+        let output = security_stdin(&script)?;
         command_ok(&output, "Không lưu được refresh token vào Keychain.")
     }
 
@@ -615,16 +613,8 @@ fn write_antigravity_keychain(fresh_session: &FreshSession) -> Result<(), String
     );
     let _ = security(&["delete-generic-password", "-s", "gemini", "-a", "antigravity"]);
     // -A lets the Antigravity app read this item without an extra prompt.
-    let output = security(&[
-        "add-generic-password",
-        "-s",
-        "gemini",
-        "-a",
-        "antigravity",
-        "-w",
-        &secret,
-        "-A",
-    ])?;
+    let script = add_generic_password_script("gemini", "antigravity", &secret, &["-A"])?;
+    let output = security_stdin(&script)?;
     command_ok(&output, "Không ghi được phiên vào Keychain của Antigravity.")
 }
 
@@ -646,16 +636,8 @@ fn restore_antigravity_keychain(backup_value: Option<&str>) -> Result<(), String
     let Some(backup_value) = backup_value else {
         return Ok(());
     };
-    let output = security(&[
-        "add-generic-password",
-        "-s",
-        "gemini",
-        "-a",
-        "antigravity",
-        "-w",
-        backup_value,
-        "-A",
-    ])?;
+    let script = add_generic_password_script("gemini", "antigravity", backup_value, &["-A"])?;
+    let output = security_stdin(&script)?;
     command_ok(&output, "Không khôi phục được phiên cũ.")
 }
 
@@ -790,6 +772,48 @@ fn security(args: &[&str]) -> Result<std::process::Output, String> {
         .map_err(|error| error.to_string())
 }
 
+/// The secret stays on stdin. `security -w` would put it in the process list.
+fn security_stdin(script: &str) -> Result<std::process::Output, String> {
+    let mut child = Command::new("security")
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or("Không mở được stdin của security.")?;
+    stdin.write_all(script.as_bytes()).map_err(|error| error.to_string())?;
+    if !script.ends_with('\n') {
+        stdin.write_all(b"\n").map_err(|error| error.to_string())?;
+    }
+    drop(stdin);
+    child.wait_with_output().map_err(|error| error.to_string())
+}
+
+fn add_generic_password_script(
+    service: &str,
+    account: &str,
+    secret: &str,
+    extra_flags: &[&str],
+) -> Result<String, String> {
+    if [service, account, secret]
+        .into_iter()
+        .any(|value| value.chars().any(char::is_whitespace))
+        || extra_flags.iter().any(|flag| flag.chars().any(char::is_whitespace))
+    {
+        return Err("Mật khẩu Keychain chứa khoảng trắng.".into());
+    }
+    let mut command = format!("add-generic-password -s {service} -a {account} -w {secret}");
+    for flag in extra_flags {
+        command.push(' ');
+        command.push_str(flag);
+    }
+    Ok(command)
+}
+
 fn command_ok(output: &std::process::Output, fallback: &str) -> Result<(), String> {
     if output.status.success() {
         Ok(())
@@ -895,5 +919,21 @@ mod tests {
                 "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn keychain_add_script_keeps_the_secret_out_of_the_argument_list() {
+        let script = add_generic_password_script(
+            "antigravity-switcher",
+            "account-1",
+            "secret+/=test",
+            &["-U"],
+        )
+        .unwrap();
+        assert_eq!(
+            script,
+            "add-generic-password -s antigravity-switcher -a account-1 -w secret+/=test -U"
+        );
+        assert!(add_generic_password_script("svc", "acct", "has space", &[]).is_err());
     }
 }

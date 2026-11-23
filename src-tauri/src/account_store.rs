@@ -1,4 +1,7 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::cell::Cell;
 use std::fs;
 use std::path::PathBuf;
 #[cfg(test)]
@@ -15,6 +18,15 @@ pub fn normalize_auto_check_interval_minutes(minutes: u64) -> u64 {
     } else {
         DEFAULT_AUTO_CHECK_INTERVAL_MINUTES
     }
+}
+
+pub fn token_fingerprint(refresh_token: &str) -> String {
+    let digest = Sha256::digest(refresh_token.as_bytes());
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    digest
+        .iter()
+        .flat_map(|byte| [HEX[(byte >> 4) as usize] as char, HEX[(byte & 0x0f) as usize] as char])
+        .collect()
 }
 
 pub trait TokenVault {
@@ -36,6 +48,8 @@ pub struct AccountRecord {
     pub last_error: Option<String>,
     #[serde(default)]
     pub tier_downgraded: bool,
+    #[serde(default)]
+    pub token_fingerprint: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -122,9 +136,11 @@ impl<V: TokenVault> AccountStore<V> {
         let Some(refresh_token) = refresh_token.map(str::trim).filter(|value| !value.is_empty()) else {
             return Ok(());
         };
+        self.backfill_missing_fingerprints()?;
+        let live_fingerprint = token_fingerprint(refresh_token);
         let matched_id = self.list_accounts()?.into_iter().find_map(|record| {
-            let stored_token = self.load_refresh_token(&record.id).ok()?;
-            (stored_token == refresh_token).then_some(record.id)
+            (!record.token_fingerprint.is_empty() && record.token_fingerprint == live_fingerprint)
+                .then_some(record.id)
         });
         let mut index = self.read_index()?;
         if index.current_account_id == matched_id {
@@ -149,6 +165,7 @@ impl<V: TokenVault> AccountStore<V> {
                 .save_refresh_token(&existing.id, refresh_token)?;
             let mut updated = existing;
             updated.email = clean_email.to_string();
+            updated.token_fingerprint = token_fingerprint(refresh_token);
             updated.needs_relogin = false;
             updated.last_error = None;
             self.write_record(&updated)?;
@@ -169,6 +186,7 @@ impl<V: TokenVault> AccountStore<V> {
             needs_relogin: false,
             last_error: None,
             tier_downgraded: false,
+            token_fingerprint: token_fingerprint(refresh_token),
         };
         self.write_record(&created)?;
         index.ordered_ids.push(account_id);
@@ -189,7 +207,28 @@ impl<V: TokenVault> AccountStore<V> {
     }
 
     pub fn save_refresh_token(&mut self, account_id: &str, refresh_token: &str) -> Result<(), String> {
-        self.token_vault.save_refresh_token(account_id, refresh_token)
+        self.token_vault.save_refresh_token(account_id, refresh_token)?;
+        if let Ok(mut record) = self.read_record(account_id) {
+            record.token_fingerprint = token_fingerprint(refresh_token);
+            self.write_record(&record)?;
+        }
+        Ok(())
+    }
+
+    fn backfill_missing_fingerprints(&mut self) -> Result<(), String> {
+        let records = self.list_accounts()?;
+        for record in records {
+            if !record.token_fingerprint.is_empty() {
+                continue;
+            }
+            let Ok(stored_token) = self.load_refresh_token(&record.id) else {
+                continue;
+            };
+            let mut updated = record;
+            updated.token_fingerprint = token_fingerprint(&stored_token);
+            self.write_record(&updated)?;
+        }
+        Ok(())
     }
 
     pub fn set_current_account(&mut self, account_id: &str) -> Result<AccountRecord, String> {
@@ -272,6 +311,8 @@ impl<V: TokenVault> AccountStore<V> {
 pub struct MemoryTokenVault {
     tokens: std::collections::HashMap<String, String>,
     pub fail_delete: bool,
+    pub fail_load: bool,
+    pub load_count: Cell<u32>,
 }
 
 #[cfg(test)]
@@ -283,6 +324,10 @@ impl TokenVault for MemoryTokenVault {
     }
 
     fn load_refresh_token(&self, account_id: &str) -> Result<String, String> {
+        self.load_count.set(self.load_count.get() + 1);
+        if self.fail_load {
+            return Err("Keychain từ chối đọc.".into());
+        }
         self.tokens
             .get(account_id)
             .cloned()
@@ -380,6 +425,35 @@ mod tests {
         assert_eq!(store.read_auto_check_interval_minutes(), 10);
         store.write_auto_check_interval_minutes(130).unwrap();
         assert_eq!(store.read_auto_check_interval_minutes(), 10);
+        let _ = fs::remove_dir_all(store.root_dir());
+    }
+
+    #[test]
+    fn align_matches_a_stored_fingerprint_without_reading_the_vault() {
+        let mut store = temp_store();
+        let created = store.upsert_account("ada@example.com", "refresh-token").unwrap();
+        store.token_vault.fail_load = true;
+        store.align_current_account(Some("refresh-token")).unwrap();
+        assert_eq!(store.current_account_id().unwrap().as_deref(), Some(created.id.as_str()));
+        assert_eq!(store.token_vault.load_count.get(), 0);
+        let _ = fs::remove_dir_all(store.root_dir());
+    }
+
+    #[test]
+    fn align_backfills_a_missing_fingerprint_once() {
+        let mut store = temp_store();
+        let created = store.upsert_account("ada@example.com", "refresh-token").unwrap();
+        let mut record = store.read_record(&created.id).unwrap();
+        record.token_fingerprint.clear();
+        store.write_record(&record).unwrap();
+        store.align_current_account(Some("refresh-token")).unwrap();
+        assert_eq!(store.current_account_id().unwrap().as_deref(), Some(created.id.as_str()));
+        assert!(!store.read_record(&created.id).unwrap().token_fingerprint.is_empty());
+        let reads_after_backfill = store.token_vault.load_count.get();
+        store.token_vault.fail_load = true;
+        store.align_current_account(Some("other-token")).unwrap();
+        assert_eq!(store.token_vault.load_count.get(), reads_after_backfill);
+        assert_eq!(store.current_account_id().unwrap(), None);
         let _ = fs::remove_dir_all(store.root_dir());
     }
 }

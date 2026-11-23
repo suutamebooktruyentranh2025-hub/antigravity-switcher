@@ -1,5 +1,6 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,7 @@ use crate::host::{
     MacIdeProcess, MacIdeSession, MacTokenVault,
 };
 use crate::oauth::{build_auth_url, callback_page, oauth_client_from_env, parse_callback_request, OAUTH_WAIT_SECONDS};
-use crate::switcher::{switch_to_account, IdeProcess, SwitchError};
+use crate::switcher::{switch_to_account, IdeProcess, SwitchError, SwitchGuard};
 
 pub struct PendingOAuth {
     redirect_uri: String,
@@ -24,6 +25,7 @@ pub struct PendingOAuth {
 pub struct AppState {
     pub store: Mutex<AccountStore<MacTokenVault>>,
     pub pending_oauth: Mutex<Option<PendingOAuth>>,
+    pub switch_in_progress: AtomicBool,
 }
 
 impl AppState {
@@ -31,6 +33,7 @@ impl AppState {
         Ok(Self {
             store: Mutex::new(AccountStore::open(app_support_dir(), MacTokenVault)?),
             pending_oauth: Mutex::new(None),
+            switch_in_progress: AtomicBool::new(false),
         })
     }
 }
@@ -53,7 +56,7 @@ struct SwitchPhaseEvent {
     phase: String,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_accounts(state: State<'_, AppState>) -> Result<AccountList, String> {
     let mut store = state.store.lock().map_err(|error| error.to_string())?;
     store.align_current_account(logged_in_refresh_token().as_deref())?;
@@ -89,7 +92,7 @@ pub fn start_oauth_login(app: AppHandle, state: State<'_, AppState>) -> Result<O
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn finish_oauth_login(app: AppHandle, state: State<'_, AppState>) -> Result<AccountRecord, String> {
     let pending = state
         .pending_oauth
@@ -116,9 +119,10 @@ pub fn finish_oauth_login(app: AppHandle, state: State<'_, AppState>) -> Result<
         .ok_or("Chưa nhận được mã đăng nhập.")?;
     let fresh_session = exchange_auth_code(&auth_code, &pending.0)?;
     let email = fetch_user_email(&fresh_session.access_token)?;
+    let quota_snapshot = fetch_quota_snapshot(&fresh_session.access_token);
     let mut store = state.store.lock().map_err(|error| error.to_string())?;
     let mut record = store.upsert_account(&email, &fresh_session.refresh_token)?;
-    match fetch_quota_snapshot(&fresh_session.access_token) {
+    match quota_snapshot {
         Ok((quota_rows, tier)) => {
             record.quota = quota_rows;
             record.tier = tier;
@@ -139,9 +143,7 @@ pub fn finish_oauth_login(app: AppHandle, state: State<'_, AppState>) -> Result<
 
 #[tauri::command(async)]
 pub fn refresh_account(app: AppHandle, account_id: String, state: State<'_, AppState>) -> Result<AccountRecord, String> {
-    let mut store = state.store.lock().map_err(|error| error.to_string())?;
-    let record = apply_quota_refresh(&mut store, &account_id);
-    drop(store);
+    let record = apply_quota_refresh(&state.store, &account_id);
     crate::tray::refresh(&app);
     record
 }
@@ -154,14 +156,13 @@ pub fn refresh_all_accounts(app: AppHandle, state: State<'_, AppState>) -> Resul
     };
     let mut records = Vec::new();
     for account_id in account_ids {
-        let mut store = state.store.lock().map_err(|error| error.to_string())?;
-        records.push(apply_quota_refresh(&mut store, &account_id)?);
+        records.push(apply_quota_refresh(&state.store, &account_id)?);
     }
     crate::tray::refresh(&app);
     Ok(records)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn switch_account(app: AppHandle, account_id: String) -> Result<AccountRecord, String> {
     let result = switch_saved_account(&app, &account_id);
     crate::tray::refresh(&app);
@@ -171,21 +172,27 @@ pub fn switch_account(app: AppHandle, account_id: String) -> Result<AccountRecor
 pub fn switch_saved_account(app: &AppHandle, account_id: &str) -> Result<AccountRecord, String> {
     let account_id = account_id.to_string();
     let state = app.state::<AppState>();
-    let mut store = state.store.lock().map_err(|error| error.to_string())?;
-    let existing = store
-        .list_accounts()?
-        .into_iter()
-        .find(|record| record.id == account_id)
-        .ok_or_else(|| format!("Không thấy tài khoản {account_id}."))?;
-    if existing.needs_relogin {
+    let Some(_switch_guard) = SwitchGuard::acquire(&state.switch_in_progress) else {
         return Err(error_json(
-            "relogin",
-            "Phiên hết hạn. Hãy đăng nhập lại tài khoản này.",
+            "busy",
+            "Đang chuyển tài khoản. Hãy đợi lượt trước xong.",
         ));
-    }
-    let refresh_token = store.load_refresh_token(&account_id).map_err(|error| {
-        error_json("relogin", &error)
-    })?;
+    };
+    let refresh_token = {
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        let existing = store
+            .read_record(&account_id)
+            .map_err(|_| format!("Không thấy tài khoản {account_id}."))?;
+        if existing.needs_relogin {
+            return Err(error_json(
+                "relogin",
+                "Phiên hết hạn. Hãy đăng nhập lại tài khoản này.",
+            ));
+        }
+        store
+            .load_refresh_token(&account_id)
+            .map_err(|error| error_json("relogin", &error))?
+    };
     let phase_app = app.clone();
     let phase_account_id = account_id.clone();
     let ide_process = MacIdeProcess::new();
@@ -204,8 +211,12 @@ pub fn switch_saved_account(app: &AppHandle, account_id: &str) -> Result<Account
             );
         },
     );
+    let mut store = state.store.lock().map_err(|error| error.to_string())?;
     match switched {
         Ok(fresh_session) => {
+            if store.read_record(&account_id).is_err() {
+                return Err(format!("Không thấy tài khoản {account_id}."));
+            }
             store.save_refresh_token(&account_id, &fresh_session.refresh_token)?;
             store.set_current_account(&account_id)
         }
@@ -215,7 +226,9 @@ pub fn switch_saved_account(app: &AppHandle, account_id: &str) -> Result<Account
                 .ok()
                 .and_then(|value| value.get("message").and_then(|item| item.as_str()).map(str::to_string))
                 .unwrap_or_else(|| "Chuyển tài khoản lỗi.".into());
-            let mut record = existing;
+            let Ok(mut record) = store.read_record(&account_id) else {
+                return Err(failure_json);
+            };
             if failure_json.contains("\"relogin\"") {
                 record.needs_relogin = true;
             }
@@ -226,12 +239,12 @@ pub fn switch_saved_account(app: &AppHandle, account_id: &str) -> Result<Account
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn relaunch_antigravity() -> Result<(), String> {
     MacIdeProcess::new().launch()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_account(app: AppHandle, account_id: String, state: State<'_, AppState>) -> Result<(), String> {
     let mut store = state.store.lock().map_err(|error| error.to_string())?;
     store.delete_account(&account_id)?;

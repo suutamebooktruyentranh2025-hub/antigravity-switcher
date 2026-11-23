@@ -2,9 +2,11 @@ use std::cell::Cell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::account_store::{AccountRecord, AccountStore, TokenVault};
+use crate::quota_refresh::{commit_quota_outcome, QuotaOutcome, QuotaResult, RefreshNotice};
 use crate::oauth::oauth_client_from_env;
 use crate::quota::{
     antigravity_user_agent, classify_refresh_failure, load_code_assist_body, parse_tier_id,
@@ -459,93 +461,71 @@ fn post_cloud_code(
 }
 
 pub fn apply_quota_refresh<V: TokenVault>(
-    store: &mut AccountStore<V>,
+    store: &Mutex<AccountStore<V>>,
     account_id: &str,
 ) -> Result<AccountRecord, String> {
-    let mut record = store
-        .list_accounts()?
-        .into_iter()
-        .find(|item| item.id == account_id)
-        .ok_or_else(|| format!("Không thấy tài khoản {account_id}."))?;
-    let previous_needs_relogin = record.needs_relogin;
-    let old_tier = record.tier.clone();
-
-    let refresh_token = match store.load_refresh_token(account_id) {
-        Ok(token) => token,
-        Err(error) => {
-            if !previous_needs_relogin {
-                crate::notify::send_notification(
-                    "Antigravity Switcher",
-                    &format!("⚠️ Phiên đăng nhập của tài khoản {} đã hết hạn. Vui lòng đăng nhập lại!", record.email),
-                );
-            }
-            record.needs_relogin = true;
-            record.last_error = Some(error);
-            store.save_record(&record)?;
-            return Ok(record);
+    let token_result = {
+        let store = store.lock().map_err(|error| error.to_string())?;
+        if store.read_record(account_id).is_err() {
+            return Err(format!("Không thấy tài khoản {account_id}."));
         }
+        store.load_refresh_token(account_id)
     };
-    let fresh_session = match refresh_access_session(&refresh_token) {
-        Ok(session) => session,
-        Err(RefreshFailure::Relogin(message)) => {
-            if !previous_needs_relogin {
-                crate::notify::send_notification(
-                    "Antigravity Switcher",
-                    &format!("⚠️ Phiên đăng nhập của tài khoản {} đã hết hạn. Vui lòng đăng nhập lại!", record.email),
-                );
-            }
-            record.needs_relogin = true;
-            record.last_error = Some(message);
-            store.save_record(&record)?;
-            return Ok(record);
-        }
-        Err(RefreshFailure::KeepSnapshot(message)) => {
-            record.last_error = Some(message);
-            store.save_record(&record)?;
-            return Ok(record);
-        }
+    let outcome = match token_result {
+        Ok(refresh_token) => fetch_quota_outcome(&refresh_token),
+        Err(error) => QuotaOutcome {
+            refreshed_token: None,
+            result: QuotaResult::Relogin(error),
+        },
     };
-    store.save_refresh_token(account_id, &fresh_session.refresh_token)?;
-    match fetch_quota_snapshot(&fresh_session.access_token) {
-        Ok((quota_rows, new_tier)) => {
-            if crate::quota::is_tier_downgrade(old_tier.as_deref(), new_tier.as_deref()) {
-                record.tier_downgraded = true;
-                let old = old_tier.as_deref().unwrap_or("PRO");
-                let new = new_tier.as_deref().unwrap_or("FREE");
-                crate::notify::send_notification(
-                    "Antigravity Switcher",
-                    &format!("⚠️ Cảnh báo: Tài khoản {} đã bị hạ cấp gói cước ({} → {})! Vui lòng kiểm tra lại gói Google.", record.email, old, new),
-                );
-            } else if new_tier.as_deref() == Some("PRO") || new_tier.as_deref() == Some("ULTRA") {
-                record.tier_downgraded = false;
-            }
-            record.quota = quota_rows;
-            record.tier = new_tier;
-            record.quota_refreshed_at = Some(chrono::Utc::now().to_rfc3339());
-            record.needs_relogin = false;
-            record.last_error = None;
-        }
-        Err(error) => {
-            let failure = classify_refresh_failure(None, &error);
-            match failure {
-                RefreshFailure::Relogin(message) => {
-                    if !previous_needs_relogin {
-                        crate::notify::send_notification(
-                            "Antigravity Switcher",
-                            &format!("⚠️ Phiên đăng nhập của tài khoản {} đã hết hạn. Vui lòng đăng nhập lại!", record.email),
-                        );
-                    }
-                    record.needs_relogin = true;
-                    record.last_error = Some(message);
-                }
-                RefreshFailure::KeepSnapshot(message) => {
-                    record.last_error = Some(message);
-                }
-            }
-        }
+    let refreshed_at = chrono::Utc::now().to_rfc3339();
+    let (record, notice) = {
+        let mut store = store.lock().map_err(|error| error.to_string())?;
+        commit_quota_outcome(&mut store, account_id, outcome, &refreshed_at)?
+    };
+    if let Some(notice) = notice {
+        send_refresh_notice(&record.email, &notice);
     }
-    store.save_record(&record)?;
     Ok(record)
+}
+
+fn fetch_quota_outcome(refresh_token: &str) -> QuotaOutcome {
+    let fresh_session = match refresh_access_session(refresh_token) {
+        Ok(session) => session,
+        Err(failure) => {
+            return QuotaOutcome {
+                refreshed_token: None,
+                result: refresh_failure_result(failure),
+            }
+        }
+    };
+    let result = match fetch_quota_snapshot(&fresh_session.access_token) {
+        Ok((quota, tier)) => QuotaResult::Fetched { quota, tier },
+        Err(error) => refresh_failure_result(classify_refresh_failure(None, &error)),
+    };
+    QuotaOutcome {
+        refreshed_token: Some(fresh_session.refresh_token),
+        result,
+    }
+}
+
+fn refresh_failure_result(failure: RefreshFailure) -> QuotaResult {
+    match failure {
+        RefreshFailure::Relogin(message) => QuotaResult::Relogin(message),
+        RefreshFailure::KeepSnapshot(message) => QuotaResult::KeepSnapshot(message),
+    }
+}
+
+fn send_refresh_notice(email: &str, notice: &RefreshNotice) {
+    let message = match notice {
+        RefreshNotice::SessionExpired => {
+            format!("⚠️ Phiên đăng nhập của tài khoản {email} đã hết hạn. Vui lòng đăng nhập lại!")
+        }
+        RefreshNotice::TierDowngraded { old_tier, new_tier } => format!(
+            "⚠️ Cảnh báo: Tài khoản {email} đã bị hạ cấp gói cước ({old_tier} → {new_tier})! Vui lòng kiểm tra lại gói Google."
+        ),
+    };
+    crate::notify::send_notification("Antigravity Switcher", &message);
 }
 
 fn fetch_tier(client: &reqwest::blocking::Client, access_token: &str) -> Option<String> {

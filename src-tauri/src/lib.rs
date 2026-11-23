@@ -3,6 +3,7 @@ mod commands;
 mod host;
 mod oauth;
 mod quota;
+mod quota_refresh;
 mod session;
 mod switcher;
 mod tray;

@@ -103,16 +103,7 @@ pub fn check_and_refresh_current_account(app: &AppHandle) {
 
     let _ = app.emit("refreshing-account", Some(&account_id));
 
-    let refresh_result = {
-        let mut store = match state.store.lock() {
-            Ok(s) => s,
-            Err(_) => {
-                let _ = app.emit("refreshing-account", None::<String>);
-                return;
-            }
-        };
-        apply_quota_refresh(&mut store, &account_id)
-    };
+    let refresh_result = apply_quota_refresh(&state.store, &account_id);
 
     let _ = app.emit("refreshing-account", None::<String>);
 

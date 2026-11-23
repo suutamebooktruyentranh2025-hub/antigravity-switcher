@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::session::{choose_session_target, SessionTarget};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,10 +88,49 @@ pub fn switch_to_account(
     Ok(fresh_session)
 }
 
+pub struct SwitchGuard<'a> {
+    busy_flag: &'a AtomicBool,
+}
+
+impl<'a> SwitchGuard<'a> {
+    pub fn acquire(busy_flag: &'a AtomicBool) -> Option<Self> {
+        busy_flag
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self { busy_flag })
+    }
+}
+
+impl Drop for SwitchGuard<'_> {
+    fn drop(&mut self) {
+        self.busy_flag.store(false, Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn second_switch_is_refused_until_the_first_finishes() {
+        let busy_flag = AtomicBool::new(false);
+        let first_guard = SwitchGuard::acquire(&busy_flag).unwrap();
+        assert!(SwitchGuard::acquire(&busy_flag).is_none());
+        drop(first_guard);
+        assert!(SwitchGuard::acquire(&busy_flag).is_some());
+    }
+
+    #[test]
+    fn failed_switch_releases_the_guard() {
+        let busy_flag = AtomicBool::new(false);
+        let failed_switch = || -> Result<(), String> {
+            let _guard = SwitchGuard::acquire(&busy_flag).ok_or("busy")?;
+            Err("refresh failed".into())
+        };
+        assert!(failed_switch().is_err());
+        assert!(SwitchGuard::acquire(&busy_flag).is_some());
+    }
 
     struct ScriptedRefresh {
         result: Result<FreshSession, String>,

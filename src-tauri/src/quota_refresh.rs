@@ -100,6 +100,7 @@ mod tests {
             window: "5h".into(),
             percent_remaining: 80,
             reset_at: "2026-11-23T20:00:00Z".into(),
+            ..Default::default()
         }]
     }
 

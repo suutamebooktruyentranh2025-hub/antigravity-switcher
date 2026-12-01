@@ -133,6 +133,15 @@ const vi_messages = {
   quota_weekly: "Tuần (Weekly)",
   app_purpose: "Tiện ích quản lý và chuyển đổi tài khoản Antigravity IDE",
   current_version_label: "Phiên bản hiện tại: {version}",
+  view_all_models: "Xem tất cả ({count})",
+  more_models: "+{count} model khác",
+  supported_models_title: "Model hỗ trợ",
+  supported_models_subtitle: "Các model khả dụng và quỹ hạn mức dùng chung ({window})",
+  shared_quota_pool: "Dùng chung hạn mức",
+  resets_in: "Làm mới sau {time}",
+  other_models: "Model khác",
+  locked_models_title: "Model yêu cầu gói trả phí (Paid Pro / Ultra)",
+  locked_models_badge: "Chưa hỗ trợ gói hiện tại",
 } as const;
 
 const en_messages: { [Key in keyof typeof vi_messages]: string } = {
@@ -266,6 +275,15 @@ const en_messages: { [Key in keyof typeof vi_messages]: string } = {
   quota_weekly: "Weekly",
   app_purpose: "Account switcher and quota monitor for Antigravity IDE",
   current_version_label: "Current version: {version}",
+  view_all_models: "View all ({count})",
+  more_models: "+{count} more",
+  supported_models_title: "Supported Models",
+  supported_models_subtitle: "Available models and shared quota pools ({window})",
+  shared_quota_pool: "Shared quota pool",
+  resets_in: "Resets in {time}",
+  other_models: "Other models",
+  locked_models_title: "Requires Paid Plan (Paid Pro / Ultra)",
+  locked_models_badge: "Not in current plan",
 };
 
 export type MessageKey = keyof typeof vi_messages;

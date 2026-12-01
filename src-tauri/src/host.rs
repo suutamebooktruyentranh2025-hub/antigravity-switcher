@@ -9,7 +9,8 @@ use crate::account_store::{AccountRecord, AccountStore, TokenVault};
 use crate::quota_refresh::{commit_quota_outcome, QuotaOutcome, QuotaResult, RefreshNotice};
 use crate::oauth::oauth_client_from_env;
 use crate::quota::{
-    antigravity_user_agent, classify_refresh_failure, load_code_assist_body, parse_tier_id,
+    antigravity_user_agent, classify_refresh_failure, fetch_available_models_body,
+    load_code_assist_body, parse_load_code_assist, quota_rows_from_catalog_only,
     quota_rows_from_sources, QuotaRow, RefreshFailure, ANTIGRAVITY_CLIENT_VERSION,
     MODEL_CATALOG_HOSTS, QUOTA_SUMMARY_HOSTS, TIER_HOSTS,
 };
@@ -424,17 +425,43 @@ pub fn fetch_user_email(access_token: &str) -> Result<String, String> {
 
 pub fn fetch_quota_snapshot(access_token: &str) -> Result<(Vec<QuotaRow>, Option<String>), String> {
     let client = http_client()?;
-    let summary_body = post_cloud_code(&client, access_token, &QUOTA_SUMMARY_HOSTS)?;
-    let models_body = post_cloud_code(&client, access_token, &MODEL_CATALOG_HOSTS).ok();
-    let quota_rows = quota_rows_from_sources(models_body.as_deref(), &summary_body)?;
-    let tier = fetch_tier(&client, access_token);
+    let client_version = active_client_version();
+    let (tier, project_id) = fetch_code_assist_info(&client, access_token, &client_version);
+    let summary_result = post_cloud_code_json(
+        &client,
+        access_token,
+        &QUOTA_SUMMARY_HOSTS,
+        &serde_json::json!({}),
+        &client_version,
+    );
+    let models_result = post_cloud_code_json(
+        &client,
+        access_token,
+        &MODEL_CATALOG_HOSTS,
+        &fetch_available_models_body(project_id.as_deref()),
+        &client_version,
+    );
+    let quota_rows = match (summary_result, models_result) {
+        (Ok(summary_body), models_res) => {
+            quota_rows_from_sources(models_res.as_deref().ok(), &summary_body)?
+        }
+        (Err(_), Ok(models_body)) => quota_rows_from_catalog_only(&models_body)?,
+        (Err(summary_err), Err(_)) => return Err(summary_err),
+    };
     Ok((quota_rows, tier))
 }
 
-fn post_cloud_code(
+fn active_client_version() -> String {
+    read_bundle_version(launch_path(installed_switch_process()))
+        .unwrap_or_else(|| ANTIGRAVITY_CLIENT_VERSION.to_string())
+}
+
+fn post_cloud_code_json(
     client: &reqwest::blocking::Client,
     access_token: &str,
     endpoints: &[&str],
+    body: &serde_json::Value,
+    client_version: &str,
 ) -> Result<String, String> {
     let mut last_error = "Không gọi được hạn mức.".to_string();
     for endpoint in endpoints {
@@ -443,9 +470,9 @@ fn post_cloud_code(
             .bearer_auth(access_token)
             .header(
                 reqwest::header::USER_AGENT,
-                antigravity_user_agent(ANTIGRAVITY_CLIENT_VERSION),
+                antigravity_user_agent(client_version),
             )
-            .json(&serde_json::json!({}))
+            .json(body)
             .send()
         {
             Ok(response) if response.status().is_success() => {
@@ -528,14 +555,18 @@ fn send_refresh_notice(email: &str, notice: &RefreshNotice) {
     crate::notify::send_notification("Antigravity Switcher", &message);
 }
 
-fn fetch_tier(client: &reqwest::blocking::Client, access_token: &str) -> Option<String> {
+fn fetch_code_assist_info(
+    client: &reqwest::blocking::Client,
+    access_token: &str,
+    client_version: &str,
+) -> (Option<String>, Option<String>) {
     for endpoint in TIER_HOSTS {
         let Ok(response) = client
             .post(endpoint)
             .bearer_auth(access_token)
             .header(
                 reqwest::header::USER_AGENT,
-                antigravity_user_agent(ANTIGRAVITY_CLIENT_VERSION),
+                antigravity_user_agent(client_version),
             )
             .json(&load_code_assist_body())
             .send()
@@ -546,11 +577,12 @@ fn fetch_tier(client: &reqwest::blocking::Client, access_token: &str) -> Option<
             continue;
         }
         let body_text = response.text().unwrap_or_default();
-        if let Some(tier) = parse_tier_id(&body_text) {
-            return Some(tier);
+        let (tier, project_id) = parse_load_code_assist(&body_text);
+        if tier.is_some() || project_id.is_some() {
+            return (tier, project_id);
         }
     }
-    None
+    (None, None)
 }
 
 fn parse_token_body(body_text: &str, previous_refresh_token: &str) -> Result<FreshSession, String> {

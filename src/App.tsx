@@ -40,7 +40,10 @@ import { formatQuotaClock } from "./quotaFetched";
 import {
   countTiers,
   formatResetCountdown,
+  groupQuotaByPool,
   isAccountCritical,
+  lockedModelsForAccount,
+  primaryRowsForWindow,
   quotaTone,
   rowsForWindow,
   visibleAccounts,
@@ -185,7 +188,8 @@ export function App() {
   const [app_version, setAppVersion] = useState<string | null>(null);
   const [busy_switch_id, setBusySwitchId] = useState<string | null>(null);
   const [switch_phase, setSwitchPhase] = useState<string | null>(null);
-  const [refreshing_id, setRefreshingId] = useState<string | null>(null);
+  const [manual_refreshing_id, setManualRefreshingId] = useState<string | null>(null);
+  const [auto_refreshing_id, setAutoRefreshingId] = useState<string | null>(null);
   const [relaunch_account_id, setRelaunchAccountId] = useState<string | null>(null);
   const [add_open, setAddOpen] = useState(false);
   const [oauth_url, setOauthUrl] = useState("");
@@ -201,6 +205,7 @@ export function App() {
   const [now_ms, setNowMs] = useState(() => Date.now());
   const [view_mode, setViewMode] = useState<ViewMode>(() => readViewMode(localStorage.getItem(VIEW_MODE_STORAGE_KEY)));
   const [hero_copied, setHeroCopied] = useState(false);
+  const [models_modal_account_id, setModelsModalAccountId] = useState<string | null>(null);
   const search_input_ref = useRef<HTMLInputElement>(null);
   const oauth_active_ref = useRef(false);
   const oauth_finishing_ref = useRef(false);
@@ -268,7 +273,7 @@ export function App() {
       unlisten_phase = stop;
     });
     void listenRefreshingAccount((accountId) => {
-      setRefreshingId(accountId);
+      setAutoRefreshingId(accountId);
     }).then((stop) => {
       unlisten_refreshing = stop;
     });
@@ -346,17 +351,18 @@ export function App() {
   }, [quota_window]);
 
   useEffect(() => {
-    if (!settings_open) {
+    if (!settings_open && !models_modal_account_id) {
       return;
     }
     const on_key_down = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         setSettingsOpen(false);
+        setModelsModalAccountId(null);
       }
     };
     window.addEventListener("keydown", on_key_down);
     return () => window.removeEventListener("keydown", on_key_down);
-  }, [settings_open]);
+  }, [settings_open, models_modal_account_id]);
 
   const resolved_scheme: ResolvedScheme = resolveColorScheme(color_scheme, system_dark);
   const t = (key: MessageKey, values?: Record<string, string>) => translate(locale, key, values);
@@ -367,10 +373,18 @@ export function App() {
     : "";
   const counts = countTiers(accounts, search_query);
   const visible = visibleAccounts(accounts, search_query, tier_filter);
+  const refreshing_id = manual_refreshing_id ?? auto_refreshing_id;
   const controls_locked = busy_switch_id !== null || refreshing_id !== null;
 
   const current_account = accounts.find((a) => a.id === current_account_id);
   const current_rows = current_account ? rowsForWindow(current_account, quota_window) : [];
+  const current_primary_rows = current_account ? primaryRowsForWindow(current_account, quota_window, 4) : [];
+  const models_modal_account = models_modal_account_id
+    ? accounts.find((a) => a.id === models_modal_account_id) ?? null
+    : null;
+  const models_modal_rows = models_modal_account ? rowsForWindow(models_modal_account, quota_window) : [];
+  const models_modal_pools = groupQuotaByPool(models_modal_rows, t("other_models"));
+  const models_modal_locked = models_modal_account ? lockedModelsForAccount(models_modal_account) : [];
   const is_current_critical = current_account ? isAccountCritical(current_account) : false;
   const is_current_refreshing = current_account ? (refreshing_id === "all" || refreshing_id === current_account.id) : false;
   const has_current_health_warning = current_account
@@ -378,22 +392,22 @@ export function App() {
     : false;
 
   async function onRefreshAll() {
-    setRefreshingId("all");
+    setManualRefreshingId("all");
     try {
       const next_accounts = await refreshAllAccounts();
       setAccounts(next_accounts);
     } finally {
-      setRefreshingId(null);
+      setManualRefreshingId(null);
     }
   }
 
   async function onRefreshOne(account_id: string) {
-    setRefreshingId(account_id);
+    setManualRefreshingId(account_id);
     try {
       const updated = await refreshAccount(account_id);
       setAccounts((current) => current.map((account) => (account.id === updated.id ? updated : account)));
     } finally {
-      setRefreshingId(null);
+      setManualRefreshingId(null);
     }
   }
 
@@ -449,7 +463,7 @@ export function App() {
   }
 
   async function onRelaunch(account_id: string) {
-    setRefreshingId(`relaunch:${account_id}`);
+    setManualRefreshingId(`relaunch:${account_id}`);
     try {
       await relaunchAntigravity();
       setRelaunchAccountId(null);
@@ -464,7 +478,7 @@ export function App() {
         ),
       );
     } finally {
-      setRefreshingId(null);
+      setManualRefreshingId(null);
     }
   }
 
@@ -517,7 +531,9 @@ export function App() {
   }
 
   function renderAccountGrid(account: AccountRecord) {
-    const quota_rows = rowsForWindow(account, quota_window);
+    const all_rows = rowsForWindow(account, quota_window);
+    const quota_rows = primaryRowsForWindow(account, quota_window, 4);
+    const extra_model_count = Math.max(0, all_rows.length - quota_rows.length);
     const is_current = account.id === current_account_id;
     const is_switching = account.id === busy_switch_id;
     const is_refreshing = refreshing_id === "all" || refreshing_id === account.id;
@@ -539,7 +555,7 @@ export function App() {
           </div>
           <div className="bento-card-header-actions">
             <button className={is_refreshing ? "icon-button refresh-btn is-loading" : "icon-button refresh-btn"} disabled={controls_locked} aria-busy={is_refreshing} aria-label={is_refreshing ? t("refreshing") : t("refresh")} title={is_refreshing ? t("refreshing") : t("refresh")} onClick={() => void onRefreshOne(account.id)}>
-              {is_refreshing ? <span className="spinner" aria-hidden="true" /> : <ActionIcon icon_name="refresh" />}
+              <ActionIcon icon_name="refresh" />
             </button>
             <button className="icon-button danger" disabled={controls_locked} aria-label={t("delete")} title={t("delete")} onClick={() => setDeleteTarget(account)}>
               <ActionIcon icon_name="trash" />
@@ -578,7 +594,7 @@ export function App() {
               return (
                 <div className={`bento-mini-bar ${tone}`} key={`${row.model_name}-${row.window}-${row.reset_at}`}>
                   <div className="bento-mini-bar-labels">
-                    <span className="bento-mini-name">{row.model_name}</span>
+                    <span className="bento-mini-name" title={row.pool_group ? `${row.model_name} • ${row.pool_group}` : row.model_name}>{row.model_name}</span>
                     <span className="bento-mini-pct mono">{row.percent_remaining}%</span>
                   </div>
                   <div className="bento-mini-track">
@@ -587,6 +603,15 @@ export function App() {
                 </div>
               );
             })}
+            {extra_model_count > 0 ? (
+              <button
+                type="button"
+                className="bento-more-models-btn"
+                onClick={() => setModelsModalAccountId(account.id)}
+              >
+                {t("more_models", { count: String(extra_model_count) })}
+              </button>
+            ) : null}
           </div>
         )}
         {account.last_error ? <p className="error-text">{localizeHostMessage(locale, account.last_error)}</p> : null}
@@ -615,7 +640,9 @@ export function App() {
   }
 
   function renderAccountList(account: AccountRecord) {
-    const quota_rows = rowsForWindow(account, quota_window);
+    const all_rows = rowsForWindow(account, quota_window);
+    const quota_rows = primaryRowsForWindow(account, quota_window, 3);
+    const extra_model_count = Math.max(0, all_rows.length - quota_rows.length);
     const is_current = account.id === current_account_id;
     const is_switching = account.id === busy_switch_id;
     const is_refreshing = refreshing_id === "all" || refreshing_id === account.id;
@@ -647,21 +674,33 @@ export function App() {
           ) : quota_rows.length === 0 ? (
             <span className="muted text-xs">{t("no_quota")}</span>
           ) : (
-            quota_rows.slice(0, 3).map((row) => {
-              const tone = quotaTone(row.percent_remaining);
-              return (
-                <div key={`${row.model_name}-${row.window}`} className={`compact-quota-chip ${tone}`} title={`${row.model_name}: ${row.percent_remaining}%`}>
-                  <span className="compact-quota-name">{row.model_name}</span>
-                  <span className="compact-quota-pct mono">{row.percent_remaining}%</span>
-                </div>
-              );
-            })
+            <>
+              {quota_rows.map((row) => {
+                const tone = quotaTone(row.percent_remaining);
+                return (
+                  <div key={`${row.model_name}-${row.window}`} className={`compact-quota-chip ${tone}`} title={row.pool_group ? `${row.model_name} (${row.pool_group}): ${row.percent_remaining}%` : `${row.model_name}: ${row.percent_remaining}%`}>
+                    <span className="compact-quota-name">{row.model_name}</span>
+                    <span className="compact-quota-pct mono">{row.percent_remaining}%</span>
+                  </div>
+                );
+              })}
+              {extra_model_count > 0 ? (
+                <button
+                  type="button"
+                  className="compact-more-models-btn"
+                  title={t("view_all_models", { count: String(all_rows.length) })}
+                  onClick={() => setModelsModalAccountId(account.id)}
+                >
+                  +{extra_model_count}
+                </button>
+              ) : null}
+            </>
           )}
         </div>
 
         <div className="account-row-actions">
           <button className={is_refreshing ? "icon-button refresh-btn is-loading" : "icon-button refresh-btn"} disabled={controls_locked} aria-busy={is_refreshing} aria-label={is_refreshing ? t("refreshing") : t("refresh")} title={is_refreshing ? t("refreshing") : t("refresh")} onClick={() => void onRefreshOne(account.id)}>
-            {is_refreshing ? <span className="spinner" aria-hidden="true" /> : <ActionIcon icon_name="refresh" />}
+            <ActionIcon icon_name="refresh" />
           </button>
           {!is_current ? (
             <button
@@ -705,7 +744,7 @@ export function App() {
             title={refreshing_id === "all" ? t("refreshing") : t("refresh_all")}
             onClick={() => void onRefreshAll()}
           >
-            {refreshing_id === "all" ? <span className="spinner" aria-hidden="true" /> : <ActionIcon icon_name="refresh" />}
+            <ActionIcon icon_name="refresh" />
           </button>
           <button className="icon-button" aria-label={t("settings")} title={t("settings")} onClick={() => { setSettingsTab("general"); setSettingsOpen(true); }}>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
@@ -764,11 +803,7 @@ export function App() {
                   aria-busy={is_current_refreshing}
                   onClick={() => void onRefreshOne(current_account.id)}
                 >
-                  {is_current_refreshing ? (
-                    <span className="spinner" aria-hidden="true" />
-                  ) : (
-                    <ActionIcon icon_name="refresh" />
-                  )}
+                  <ActionIcon icon_name="refresh" />
                   <span>{is_current_refreshing ? t("refreshing") : t("refresh_quota")}</span>
                 </button>
               </div>
@@ -797,20 +832,35 @@ export function App() {
             </div>
 
             {/* Circular Gauges Row */}
-            {current_rows.length === 0 ? (
+            {current_primary_rows.length === 0 ? (
               <p className="bento-no-quota">{t("no_quota")}</p>
             ) : (
-              <div className="bento-gauges-row">
-                {current_rows.map((row) => (
-                  <CircularGauge
-                    key={`bento-hero-${row.model_name}-${row.window}-${row.reset_at}`}
-                    model_name={row.model_name}
-                    percent={row.percent_remaining}
-                    reset_text={formatResetCountdown(row.reset_at, now_ms) || "N/A"}
-                    window_label={row.window === "5h" ? "5H" : t("week")}
-                  />
-                ))}
-              </div>
+              <>
+                <div className="bento-gauges-row">
+                  {current_primary_rows.map((row) => (
+                    <CircularGauge
+                      key={`bento-hero-${row.model_name}-${row.window}-${row.reset_at}`}
+                      model_name={row.model_name}
+                      percent={row.percent_remaining}
+                      reset_text={formatResetCountdown(row.reset_at, now_ms) || "N/A"}
+                      window_label={row.window === "5h" ? "5H" : t("week")}
+                      pool_group={row.pool_group}
+                    />
+                  ))}
+                </div>
+                {current_rows.length > 0 ? (
+                  <div className="bento-gauges-footer">
+                    <button
+                      type="button"
+                      className="bento-view-models-btn"
+                      onClick={() => current_account && setModelsModalAccountId(current_account.id)}
+                    >
+                      <span>{t("view_all_models", { count: String(current_rows.length) })}</span>
+                      <span aria-hidden="true">›</span>
+                    </button>
+                  </div>
+                ) : null}
+              </>
             )}
           </article>
 
@@ -1161,6 +1211,92 @@ export function App() {
             <div className="dialog-actions">
               <button className="action-button" onClick={() => setDeleteTarget(null)}>{t("cancel")}</button>
               <button className="action-button danger" onClick={() => void onConfirmDelete()}>{t("delete")}</button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {models_modal_account ? (
+        <div className="dialog-backdrop" onClick={(event) => { if (event.target === event.currentTarget) setModelsModalAccountId(null); }}>
+          <div className="dialog models-dialog" role="dialog" aria-modal="true" aria-label={t("supported_models_title")}>
+            <header className="models-modal-header">
+              <div className="models-modal-title-wrap">
+                <div className="models-modal-title-row">
+                  <h2>{t("supported_models_title")}</h2>
+                  {models_modal_account.tier ? (
+                    <span className={`tier-badge ${models_modal_account.tier.toLowerCase()}`}>
+                      {models_modal_account.tier === "FREE" ? "FREE" : models_modal_account.tier}
+                    </span>
+                  ) : null}
+                  <span className="bento-gauge-window">{quota_window === "5h" ? "5H" : t("week")}</span>
+                </div>
+                <p className="models-modal-email">{models_modal_account.email}</p>
+                <p className="models-modal-subtitle">
+                  {t("supported_models_subtitle", { window: quota_window === "5h" ? "5H" : t("week") })}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="settings-close-btn"
+                aria-label={t("close")}
+                onClick={() => setModelsModalAccountId(null)}
+              >
+                ✕
+              </button>
+            </header>
+
+            <div className="models-modal-body">
+              {models_modal_pools.length === 0 && models_modal_locked.length === 0 ? (
+                <p className="muted">{t("no_quota")}</p>
+              ) : (
+                <>
+                  {models_modal_pools.map((pool) => {
+                    const tone = quotaTone(pool.percent_remaining);
+                    const countdown = formatResetCountdown(pool.reset_at, now_ms) || "N/A";
+                    return (
+                      <section key={pool.pool_name} className={`models-pool-card ${tone}`}>
+                        <div className="models-pool-header">
+                          <div className="models-pool-title-group">
+                            <h3 className="models-pool-name">{pool.pool_name}</h3>
+                            <span className="models-pool-shared-badge">{t("shared_quota_pool")}</span>
+                          </div>
+                          <span className="models-pool-pct mono">{pool.percent_remaining}%</span>
+                        </div>
+                        <div className="bento-mini-track">
+                          <div className="bento-mini-fill" style={{ width: `${Math.max(0, Math.min(100, pool.percent_remaining))}%` }} />
+                        </div>
+                        <div className="models-pool-reset">{t("resets_in", { time: countdown })}</div>
+                        <ul className="models-pool-list">
+                          {pool.rows.map((row) => (
+                            <li key={`${pool.pool_name}-${row.model_name}`} className="models-pool-item">
+                              <span className="models-pool-item-dot" aria-hidden="true" />
+                              <span className="models-pool-item-name">{row.model_name}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </section>
+                    );
+                  })}
+                  {models_modal_locked.length > 0 ? (
+                    <section className="models-pool-card models-pool-locked">
+                      <div className="models-pool-header">
+                        <div className="models-pool-title-group">
+                          <h3 className="models-pool-name">{t("locked_models_title")}</h3>
+                          <span className="models-pool-shared-badge">{t("locked_models_badge")}</span>
+                        </div>
+                      </div>
+                      <ul className="models-pool-list">
+                        {models_modal_locked.map((row) => (
+                          <li key={`locked-${row.model_name}`} className="models-pool-item locked">
+                            <span className="models-pool-item-lock" aria-hidden="true">🔒</span>
+                            <span className="models-pool-item-name">{row.model_name}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </section>
+                  ) : null}
+                </>
+              )}
             </div>
           </div>
         </div>

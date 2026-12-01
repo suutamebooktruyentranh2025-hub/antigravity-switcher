@@ -28,6 +28,10 @@ test("english replaces placeholders and known host messages", () => {
   expect(translate("vi", "recommended")).toBe("Khuyên dùng");
   expect(translate("en", "recommended")).toBe("Recommended");
   expect(translate("vi", "switch_to_this_account")).toBe("Chuyển sang tài khoản này");
+  expect(translate("vi", "view_all_models", { count: "5" })).toBe("Xem tất cả (5)");
+  expect(translate("en", "view_all_models", { count: "5" })).toBe("View all (5)");
+  expect(translate("vi", "supported_models_title")).toBe("Model hỗ trợ");
+  expect(translate("en", "supported_models_title")).toBe("Supported Models");
   expect(localizeHostMessage("en", "Máy chưa cài Antigravity IDE.")).toBe("Antigravity IDE is not installed.");
   expect(localizeHostMessage("en", "Không thấy tài khoản sample-pro.")).toBe("Account sample-pro was not found.");
   expect(localizeHostMessage("vi", "Máy chưa cài Antigravity IDE.")).toBe("Máy chưa cài Antigravity IDE.");

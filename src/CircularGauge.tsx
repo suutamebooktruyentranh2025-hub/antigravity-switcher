@@ -14,14 +14,15 @@ export interface CircularGaugeProps {
   percent: number;
   reset_text: string;
   window_label: string;
+  pool_group?: string | null;
 }
 
-export function CircularGauge({ model_name, percent, reset_text, window_label }: CircularGaugeProps) {
+export function CircularGauge({ model_name, percent, reset_text, window_label, pool_group }: CircularGaugeProps) {
   const safe_pct = clampPercent(percent);
   const tone = quotaTone(safe_pct);
 
   return (
-    <div className={`bento-gauge-item ${tone}`}>
+    <div className={`bento-gauge-item ${tone}`} title={pool_group ? `${model_name} • ${pool_group}` : model_name}>
       <div className="bento-dial-wrap">
         <svg className="bento-dial-svg" viewBox="0 0 36 36" aria-hidden="true">
           <path
@@ -46,6 +47,7 @@ export function CircularGauge({ model_name, percent, reset_text, window_label }:
         <span className="bento-gauge-reset mono">{reset_text}</span>
         <span className="bento-gauge-window">{window_label}</span>
       </div>
+      {pool_group ? <span className="bento-gauge-pool">{pool_group}</span> : null}
     </div>
   );
 }

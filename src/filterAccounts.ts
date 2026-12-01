@@ -6,6 +6,16 @@ export interface QuotaRow {
   window: string;
   percent_remaining: number;
   reset_at: string;
+  pool_group?: string | null;
+  is_primary?: boolean;
+  disabled?: boolean;
+}
+
+export interface QuotaPoolGroup {
+  pool_name: string;
+  percent_remaining: number;
+  reset_at: string;
+  rows: QuotaRow[];
 }
 
 export interface AccountRecord {
@@ -73,11 +83,51 @@ export function quotaTone(percent_remaining: number): QuotaTone {
 }
 
 export function rowsForWindow(account: AccountRecord, quota_window: QuotaWindow): QuotaRow[] {
-  return account.quota.filter((row) => row.window === quota_window);
+  return account.quota.filter((row) => !row.disabled && row.window === quota_window);
+}
+
+export function lockedModelsForAccount(account: AccountRecord): QuotaRow[] {
+  return account.quota.filter((row) => Boolean(row.disabled));
+}
+
+export function primaryRowsForWindow(
+  account: AccountRecord,
+  quota_window: QuotaWindow,
+  max_count = 4,
+): QuotaRow[] {
+  const rows = rowsForWindow(account, quota_window);
+  const flagged = rows.filter((row) => row.is_primary);
+  if (flagged.length > 0) {
+    return flagged.slice(0, max_count);
+  }
+  return rows.slice(0, max_count);
+}
+
+export function groupQuotaByPool(rows: QuotaRow[], fallback_pool_name: string): QuotaPoolGroup[] {
+  const groups: QuotaPoolGroup[] = [];
+  const index_by_name = new Map<string, number>();
+
+  for (const row of rows) {
+    const pool_name = row.pool_group?.trim() || fallback_pool_name;
+    const existing_idx = index_by_name.get(pool_name);
+    if (existing_idx !== undefined) {
+      groups[existing_idx].rows.push(row);
+    } else {
+      index_by_name.set(pool_name, groups.length);
+      groups.push({
+        pool_name,
+        percent_remaining: row.percent_remaining,
+        reset_at: row.reset_at,
+        rows: [row],
+      });
+    }
+  }
+
+  return groups;
 }
 
 export function isAccountCritical(account: AccountRecord): boolean {
-  const rows_5h = account.quota.filter((q) => q.window === "5h");
+  const rows_5h = account.quota.filter((q) => !q.disabled && q.window === "5h");
   if (rows_5h.length === 0) {
     return false;
   }

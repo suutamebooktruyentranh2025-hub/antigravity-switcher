@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -84,16 +83,14 @@ pub fn processes_to_quit(
     }
 }
 
-pub fn processes_to_launch(primary: SwitchProcessKind, ide_was_running: bool) -> Vec<SwitchProcessKind> {
-    match primary {
-        SwitchProcessKind::AntigravityApp => {
-            let mut launch_targets = vec![SwitchProcessKind::AntigravityApp];
-            if ide_was_running {
-                launch_targets.push(SwitchProcessKind::Ide);
-            }
-            launch_targets
-        }
-        SwitchProcessKind::Ide => vec![SwitchProcessKind::Ide],
+pub fn processes_to_launch(
+    primary: SwitchProcessKind,
+    ide_installed: bool,
+) -> Vec<SwitchProcessKind> {
+    if ide_installed {
+        vec![SwitchProcessKind::Ide]
+    } else {
+        vec![primary]
     }
 }
 
@@ -108,6 +105,28 @@ fn quit_script(process_kind: SwitchProcessKind) -> String {
     }
 }
 const PROCESS_WAIT: Duration = Duration::from_secs(10);
+const LAUNCH_STABILITY_WAIT: Duration = Duration::from_millis(750);
+
+pub fn should_strip_launch_env_key(key: &str) -> bool {
+    key == "ELECTRON_RUN_AS_NODE"
+        || key.starts_with("ELECTRON_")
+        || key.starts_with("VSCODE_")
+        || key.starts_with("ANTIGRAVITY_")
+        || key.starts_with("JETSKI_")
+        || key.starts_with("AGY_")
+}
+
+fn clean_open_command(target: &str) -> Command {
+    let mut command = Command::new("open");
+    for (key, _) in std::env::vars_os() {
+        if should_strip_launch_env_key(&key.to_string_lossy()) {
+            command.env_remove(&key);
+        }
+    }
+    command.env_remove("ELECTRON_RUN_AS_NODE");
+    command.arg(target);
+    command
+}
 
 pub struct MacTokenVault;
 
@@ -175,15 +194,11 @@ impl TokenRefresher for GoogleRefresher {
     }
 }
 
-pub struct MacIdeProcess {
-    ide_was_running: Cell<bool>,
-}
+pub struct MacIdeProcess;
 
 impl MacIdeProcess {
     pub fn new() -> Self {
-        Self {
-            ide_was_running: Cell::new(false),
-        }
+        Self
     }
 }
 
@@ -209,7 +224,6 @@ impl IdeProcess for MacIdeProcess {
     }
 
     fn quit(&self) -> Result<(), String> {
-        self.ide_was_running.set(ide_process_is_running());
         let quit_targets = running_quit_targets();
         for process_kind in &quit_targets {
             let _ = Command::new("osascript")
@@ -224,10 +238,10 @@ impl IdeProcess for MacIdeProcess {
     }
 
     fn launch(&self) -> Result<(), String> {
-        let launch_targets = processes_to_launch(installed_switch_process(), self.ide_was_running.get());
+        let ide_installed = Path::new(ANTIGRAVITY_IDE_APP_PATH).exists();
+        let launch_targets = processes_to_launch(installed_switch_process(), ide_installed);
         for process_kind in launch_targets {
-            let status = Command::new("open")
-                .arg(launch_path(process_kind))
+            let status = clean_open_command(launch_path(process_kind))
                 .status()
                 .map_err(|error| error.to_string())?;
             let product_name = match process_kind {
@@ -239,6 +253,9 @@ impl IdeProcess for MacIdeProcess {
             }
             if !wait_until(PROCESS_WAIT, || process_is_running(process_kind)) {
                 return Err(format!("{product_name} không xuất hiện sau khi mở."));
+            }
+            if !stays_running(LAUNCH_STABILITY_WAIT, || process_is_running(process_kind)) {
+                return Err(format!("{product_name} đã thoát ngay sau khi mở."));
             }
         }
         Ok(())
@@ -810,6 +827,17 @@ fn wait_until(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
     condition()
 }
 
+fn stays_running(duration: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < duration {
+        std::thread::sleep(Duration::from_millis(150));
+        if !condition() {
+            return false;
+        }
+    }
+    condition()
+}
+
 fn home_dir() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
 }
@@ -893,19 +921,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn relaunch_brings_back_the_ide_that_was_open() {
+    fn relaunch_opens_only_the_ide_when_installed() {
         assert_eq!(
             processes_to_launch(SwitchProcessKind::AntigravityApp, true),
-            vec![SwitchProcessKind::AntigravityApp, SwitchProcessKind::Ide]
-        );
-        assert_eq!(
-            processes_to_launch(SwitchProcessKind::AntigravityApp, false),
-            vec![SwitchProcessKind::AntigravityApp]
+            vec![SwitchProcessKind::Ide]
         );
         assert_eq!(
             processes_to_launch(SwitchProcessKind::Ide, true),
             vec![SwitchProcessKind::Ide]
         );
+        assert_eq!(
+            processes_to_launch(SwitchProcessKind::AntigravityApp, false),
+            vec![SwitchProcessKind::AntigravityApp]
+        );
+    }
+
+    #[test]
+    fn launch_env_filter_strips_electron_and_ide_vars() {
+        for key in [
+            "ELECTRON_RUN_AS_NODE",
+            "ELECTRON_NO_ASAR",
+            "VSCODE_IPC_HOOK",
+            "VSCODE_PID",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "JETSKI_APP_DATA_DIR",
+            "AGY_ENABLE_HUB",
+        ] {
+            assert!(should_strip_launch_env_key(key), "expected strip for {key}");
+        }
+        for key in ["HOME", "PATH", "USER", "TMPDIR", "SHELL"] {
+            assert!(!should_strip_launch_env_key(key), "unexpected strip for {key}");
+        }
+    }
+
+    #[test]
+    fn stays_running_detects_early_exit() {
+        let mut checks = 0;
+        assert!(stays_running(Duration::from_millis(200), || {
+            checks += 1;
+            true
+        }));
+        assert!(checks >= 1);
+
+        let mut fast_exit_checks = 0;
+        assert!(!stays_running(Duration::from_millis(500), || {
+            fast_exit_checks += 1;
+            fast_exit_checks < 2
+        }));
+        assert_eq!(fast_exit_checks, 2);
     }
 
     #[test]

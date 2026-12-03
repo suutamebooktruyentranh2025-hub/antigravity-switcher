@@ -142,6 +142,9 @@ const vi_messages = {
   other_models: "Model khác",
   locked_models_title: "Model yêu cầu gói trả phí (Paid Pro / Ultra)",
   locked_models_badge: "Chưa hỗ trợ gói hiện tại",
+  no_active_account: "Chưa kết nối tài khoản nào",
+  no_active_account_desc: "Chọn \"Chuyển sang tài khoản này\" ở danh sách bên dưới hoặc bấm \"+ Thêm tài khoản\" bên phải.",
+  quota_ready: "Sẵn sàng",
 } as const;
 
 const en_messages: { [Key in keyof typeof vi_messages]: string } = {
@@ -284,6 +287,9 @@ const en_messages: { [Key in keyof typeof vi_messages]: string } = {
   other_models: "Other models",
   locked_models_title: "Requires Paid Plan (Paid Pro / Ultra)",
   locked_models_badge: "Not in current plan",
+  no_active_account: "No active account connected",
+  no_active_account_desc: "Choose \"Switch to this account\" below or click \"+ Add account\" on the right.",
+  quota_ready: "Ready",
 };
 
 export type MessageKey = keyof typeof vi_messages;

@@ -2,10 +2,10 @@ use std::cell::Cell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::account_store::{AccountRecord, AccountStore, TokenVault};
+use crate::account_store::{token_fingerprint, AccountRecord, AccountStore, TokenVault};
 use crate::quota_refresh::{commit_quota_outcome, QuotaOutcome, QuotaResult, RefreshNotice};
 use crate::oauth::oauth_client_from_env;
 use crate::quota::{
@@ -15,10 +15,11 @@ use crate::quota::{
     MODEL_CATALOG_HOSTS, QUOTA_SUMMARY_HOSTS, TIER_HOSTS,
 };
 use crate::session::{
-    decode_standalone_backup, encode_jetski_token_file, encode_keychain_value,
-    encode_sqlite_token_value, encode_standalone_backup, ide_state_database, jetski_token_path,
-    read_jetski_token_file, read_sqlite_oauth_token, refresh_token_from_live_stores,
-    replace_sqlite_oauth_token, write_jetski_token_file, SessionTarget,
+    decode_standalone_backup, email_from_live_stores, encode_jetski_token_file,
+    encode_keychain_value, encode_sqlite_token_value, encode_standalone_backup,
+    ide_state_database, jetski_token_path, read_jetski_token_file, read_sqlite_oauth_token,
+    refresh_token_from_live_stores, replace_sqlite_oauth_token, write_jetski_token_file,
+    SessionTarget,
 };
 use crate::switcher::{FreshSession, IdeProcess, IdeSession, TokenRefresher};
 
@@ -737,22 +738,65 @@ fn restore_jetski_file(path: &Path, backup_value: Option<&str>) -> Result<(), St
     }
 }
 
-pub fn logged_in_refresh_token() -> Option<String> {
+pub fn logged_in_session() -> Option<(String, Option<String>)> {
     match installed_switch_process() {
         SwitchProcessKind::AntigravityApp => {
             let keychain_value = read_antigravity_keychain().ok().flatten();
             let jetski_file = read_jetski_token_file(&jetski_token_path(&home_dir()))
                 .ok()
                 .flatten();
-            refresh_token_from_live_stores(keychain_value.as_deref(), jetski_file.as_deref())
+            let refresh_token =
+                refresh_token_from_live_stores(keychain_value.as_deref(), jetski_file.as_deref())?;
+            let email = email_from_live_stores(keychain_value.as_deref(), jetski_file.as_deref());
+            Some((refresh_token, email))
         }
         SwitchProcessKind::Ide => {
             let encoded = read_sqlite_oauth_token(&ide_state_database(&home_dir()))
                 .ok()
                 .flatten()?;
-            crate::session::refresh_token_from_oauth_value(&encoded)
+            let refresh_token = crate::session::refresh_token_from_oauth_value(&encoded)?;
+            Some((refresh_token, None))
         }
     }
+}
+
+pub fn align_store_with_live_session<V: TokenVault>(
+    store: &mut AccountStore<V>,
+) -> Result<bool, String> {
+    static RESOLVED_LIVE_EMAIL: OnceLock<Mutex<Option<(String, Option<String>)>>> = OnceLock::new();
+    let Some((live_token, offline_email)) = logged_in_session() else {
+        return Ok(false);
+    };
+    store.align_current_session(Some(&live_token), offline_email.as_deref())?;
+    if store.current_account_id()?.is_none() && offline_email.is_none() {
+        let live_fp = token_fingerprint(&live_token);
+        let cache = RESOLVED_LIVE_EMAIL.get_or_init(|| Mutex::new(None));
+        let cached_email = cache
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .filter(|(fp, _)| fp == &live_fp)
+                    .map(|(_, email)| email.clone())
+            });
+        let resolved_email = match cached_email {
+            Some(email) => email,
+            None => {
+                let fetched = refresh_access_session(&live_token)
+                    .ok()
+                    .and_then(|fresh| fetch_user_email(&fresh.access_token).ok());
+                if let Ok(mut guard) = cache.lock() {
+                    *guard = Some((live_fp, fetched.clone()));
+                }
+                fetched
+            }
+        };
+        if let Some(email) = resolved_email {
+            store.align_current_session(Some(&live_token), Some(&email))?;
+        }
+    }
+    Ok(true)
 }
 
 fn wait_until(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {

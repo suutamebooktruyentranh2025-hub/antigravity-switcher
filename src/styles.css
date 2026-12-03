@@ -2909,3 +2909,30 @@ button, input { font: inherit; }
 .models-pool-item-lock {
   font-size: 10.5px;
 }
+
+.bento-active-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 180px;
+  border-style: dashed;
+}
+
+.bento-active-empty-content {
+  text-align: center;
+  max-width: 440px;
+}
+
+.bento-active-empty-title {
+  margin: 0 0 6px;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.bento-active-empty-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+}

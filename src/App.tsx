@@ -756,113 +756,122 @@ export function App() {
       </header>
 
       {/* MODERN BENTO HERO GRID */}
-      {current_account ? (
+      {accounts.length > 0 ? (
         <section className="bento-hero-grid" aria-label="Bento Hero Dashboard">
           {/* Tile 1: Active Account Large Card (2 columns on md) */}
-          <article className="bento-tile bento-active-tile" aria-label={t("connected_ide")}>
-            <div className="bento-tile-head">
-              <div className="bento-active-info">
-                <div className="bento-status-row">
-                  <span className="bento-status-pill">
-                    <span className="pulse-dot" aria-hidden="true" />
-                    {t("connected_ide")}
-                  </span>
-                  {current_account.tier ? (
-                    <span className={`tier-badge ${current_account.tier.toLowerCase()}`}>
-                      {current_account.tier === "FREE" ? "FREE" : current_account.tier}
+          {current_account ? (
+            <article className="bento-tile bento-active-tile" aria-label={t("connected_ide")}>
+              <div className="bento-tile-head">
+                <div className="bento-active-info">
+                  <div className="bento-status-row">
+                    <span className="bento-status-pill">
+                      <span className="pulse-dot" aria-hidden="true" />
+                      {t("connected_ide")}
                     </span>
-                  ) : null}
-                  {has_current_health_warning ? (
-                    <span className="bento-health-badge">
-                      ⚠️ {t("needs_attention")}
-                    </span>
-                  ) : null}
-                </div>
-                <div className="bento-title-row">
-                  <h1 className="bento-email">{current_account.email}</h1>
-                  <button
-                    type="button"
-                    className="bento-copy-btn"
-                    title={hero_copied ? t("copied_email") : t("copy_email")}
-                    aria-label={t("copy_email")}
-                    onClick={() => void onCopyHeroEmail(current_account.email)}
-                  >
-                    <ActionIcon icon_name={hero_copied ? "check" : "copy"} />
-                  </button>
-                </div>
-                <div className="bento-meta-row">
-                  <QuotaFetchedLabel iso={current_account.quota_refreshed_at} now_ms={now_ms} locale={locale} />
-                </div>
-              </div>
-
-              <div className="bento-active-actions">
-                <button
-                  type="button"
-                  className={is_current_refreshing ? "bento-refresh-btn is-loading" : "bento-refresh-btn"}
-                  disabled={controls_locked}
-                  aria-busy={is_current_refreshing}
-                  onClick={() => void onRefreshOne(current_account.id)}
-                >
-                  <ActionIcon icon_name="refresh" />
-                  <span>{is_current_refreshing ? t("refreshing") : t("refresh_quota")}</span>
-                </button>
-              </div>
-            </div>
-
-            {/* Dynamic Alert Banners inside Bento Active Tile */}
-            <div className="bento-banners">
-              {current_account.tier_downgraded ? (
-                <div className="tier-downgrade-banner" role="alert">
-                  <span className="critical-quota-icon">⚠️</span>
-                  <span>{t("tier_downgrade_warning")}</span>
-                </div>
-              ) : null}
-              {is_current_critical ? (
-                <div className="critical-quota-banner" role="alert">
-                  <span className="critical-quota-icon">🚨</span>
-                  <span>{t("quota_critical_warning")}</span>
-                </div>
-              ) : null}
-              {current_account.needs_relogin ? (
-                <div className="relogin-banner" role="alert">
-                  <span className="critical-quota-icon">🔑</span>
-                  <span>{t("account_relogin_warning")}</span>
-                </div>
-              ) : null}
-            </div>
-
-            {/* Circular Gauges Row */}
-            {current_primary_rows.length === 0 ? (
-              <p className="bento-no-quota">{t("no_quota")}</p>
-            ) : (
-              <>
-                <div className="bento-gauges-row">
-                  {current_primary_rows.map((row) => (
-                    <CircularGauge
-                      key={`bento-hero-${row.model_name}-${row.window}-${row.reset_at}`}
-                      model_name={row.model_name}
-                      percent={row.percent_remaining}
-                      reset_text={formatResetCountdown(row.reset_at, now_ms) || "N/A"}
-                      window_label={row.window === "5h" ? "5H" : t("week")}
-                      pool_group={row.pool_group}
-                    />
-                  ))}
-                </div>
-                {current_rows.length > 0 ? (
-                  <div className="bento-gauges-footer">
+                    {current_account.tier ? (
+                      <span className={`tier-badge ${current_account.tier.toLowerCase()}`}>
+                        {current_account.tier === "FREE" ? "FREE" : current_account.tier}
+                      </span>
+                    ) : null}
+                    {has_current_health_warning ? (
+                      <span className="bento-health-badge">
+                        ⚠️ {t("needs_attention")}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="bento-title-row">
+                    <h1 className="bento-email">{current_account.email}</h1>
                     <button
                       type="button"
-                      className="bento-view-models-btn"
-                      onClick={() => current_account && setModelsModalAccountId(current_account.id)}
+                      className="bento-copy-btn"
+                      title={hero_copied ? t("copied_email") : t("copy_email")}
+                      aria-label={t("copy_email")}
+                      onClick={() => void onCopyHeroEmail(current_account.email)}
                     >
-                      <span>{t("view_all_models", { count: String(current_rows.length) })}</span>
-                      <span aria-hidden="true">›</span>
+                      <ActionIcon icon_name={hero_copied ? "check" : "copy"} />
                     </button>
                   </div>
+                  <div className="bento-meta-row">
+                    <QuotaFetchedLabel iso={current_account.quota_refreshed_at} now_ms={now_ms} locale={locale} />
+                  </div>
+                </div>
+
+                <div className="bento-active-actions">
+                  <button
+                    type="button"
+                    className={is_current_refreshing ? "bento-refresh-btn is-loading" : "bento-refresh-btn"}
+                    disabled={controls_locked}
+                    aria-busy={is_current_refreshing}
+                    onClick={() => void onRefreshOne(current_account.id)}
+                  >
+                    <ActionIcon icon_name="refresh" />
+                    <span>{is_current_refreshing ? t("refreshing") : t("refresh_quota")}</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Dynamic Alert Banners inside Bento Active Tile */}
+              <div className="bento-banners">
+                {current_account.tier_downgraded ? (
+                  <div className="tier-downgrade-banner" role="alert">
+                    <span className="critical-quota-icon">⚠️</span>
+                    <span>{t("tier_downgrade_warning")}</span>
+                  </div>
                 ) : null}
-              </>
-            )}
-          </article>
+                {is_current_critical ? (
+                  <div className="critical-quota-banner" role="alert">
+                    <span className="critical-quota-icon">🚨</span>
+                    <span>{t("quota_critical_warning")}</span>
+                  </div>
+                ) : null}
+                {current_account.needs_relogin ? (
+                  <div className="relogin-banner" role="alert">
+                    <span className="critical-quota-icon">🔑</span>
+                    <span>{t("account_relogin_warning")}</span>
+                  </div>
+                ) : null}
+              </div>
+
+              {/* Circular Gauges Row */}
+              {current_primary_rows.length === 0 ? (
+                <p className="bento-no-quota">{t("no_quota")}</p>
+              ) : (
+                <>
+                  <div className="bento-gauges-row">
+                    {current_primary_rows.map((row) => (
+                      <CircularGauge
+                        key={`bento-hero-${row.model_name}-${row.window}-${row.reset_at}`}
+                        model_name={row.model_name}
+                        percent={row.percent_remaining}
+                        reset_text={formatResetCountdown(row.reset_at, now_ms) || (row.reset_at ? "N/A" : t("quota_ready"))}
+                        window_label={row.window === "5h" ? "5H" : t("week")}
+                        pool_group={row.pool_group}
+                      />
+                    ))}
+                  </div>
+                  {current_rows.length > 0 ? (
+                    <div className="bento-gauges-footer">
+                      <button
+                        type="button"
+                        className="bento-view-models-btn"
+                        onClick={() => current_account && setModelsModalAccountId(current_account.id)}
+                      >
+                        <span>{t("view_all_models", { count: String(current_rows.length) })}</span>
+                        <span aria-hidden="true">›</span>
+                      </button>
+                    </div>
+                  ) : null}
+                </>
+              )}
+            </article>
+          ) : (
+            <article className="bento-tile bento-active-tile bento-active-empty" aria-label={t("no_active_account")}>
+              <div className="bento-active-empty-content">
+                <h2 className="bento-active-empty-title">{t("no_active_account")}</h2>
+                <p className="bento-active-empty-desc">{t("no_active_account_desc")}</p>
+              </div>
+            </article>
+          )}
 
           {/* Tile 2: System Telemetry & Quick Action (1 column on md) */}
           <aside className="bento-tile bento-telemetry-tile">
@@ -1252,7 +1261,7 @@ export function App() {
                 <>
                   {models_modal_pools.map((pool) => {
                     const tone = quotaTone(pool.percent_remaining);
-                    const countdown = formatResetCountdown(pool.reset_at, now_ms) || "N/A";
+                    const countdown = formatResetCountdown(pool.reset_at, now_ms) || (pool.reset_at ? "N/A" : t("quota_ready"));
                     return (
                       <section key={pool.pool_name} className={`models-pool-card ${tone}`}>
                         <div className="models-pool-header">

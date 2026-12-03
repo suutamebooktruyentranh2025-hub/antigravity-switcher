@@ -1,4 +1,4 @@
-pub const OAUTH_SCOPES: &str = "openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs";
+pub const OAUTH_SCOPES: &str = "openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs https://www.googleapis.com/auth/aicode";
 
 pub fn oauth_client_from_env() -> Result<(String, String), String> {
     resolve_oauth_client(
@@ -92,6 +92,18 @@ mod tests {
         assert!(auth_url.contains("access_type=offline"));
         assert!(auth_url.contains("prompt=consent"));
         assert!(auth_url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"));
+    }
+
+    #[test]
+    fn auth_url_requests_aicode_scope() {
+        let auth_url = build_auth_url(
+            "client-123",
+            "http://127.0.0.1:54321/auth/callback",
+            "state-1",
+        )
+        .unwrap();
+        assert!(OAUTH_SCOPES.split_whitespace().any(|scope| scope == "https://www.googleapis.com/auth/aicode"));
+        assert!(auth_url.contains("googleapis.com%2Fauth%2Faicode"));
     }
 
     #[test]

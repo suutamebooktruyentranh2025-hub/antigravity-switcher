@@ -35,7 +35,10 @@ fn token_payload_json(
             "refresh_token": refresh_token,
             "expiry": expiry_rfc3339
         },
-        "auth_method": "consumer"
+        "auth_method": "consumer",
+        // Mark sign-out check as already attempted so Antigravity >= 2.37 keeps legacy
+        // non-aicode tokens active (with CCPA fallback) instead of wiping them on launch.
+        "aicode_scope_sign_out_attempted_at": chrono::Utc::now().timestamp()
     });
     if let Some(id_token) = id_token.filter(|value| !value.is_empty()) {
         payload["id_token"] = serde_json::Value::String(id_token.to_string());
@@ -69,9 +72,13 @@ pub fn encode_jetski_token_file(
     token_payload_json(access_token, refresh_token, expiry_rfc3339, id_token)
 }
 
-pub fn refresh_token_from_keychain_value(encoded: &str) -> Option<String> {
+fn decode_keychain_json(encoded: &str) -> Option<Vec<u8>> {
     let payload_b64 = encoded.trim().strip_prefix("go-keyring-base64:")?;
-    let payload_bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, payload_b64).ok()?;
+    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, payload_b64).ok()
+}
+
+pub fn refresh_token_from_keychain_value(encoded: &str) -> Option<String> {
+    let payload_bytes = decode_keychain_json(encoded)?;
     refresh_token_from_token_json(&payload_bytes)
 }
 
@@ -89,6 +96,34 @@ fn refresh_token_from_token_json(payload_bytes: &[u8]) -> Option<String> {
     }
 }
 
+fn email_from_jwt_claims(jwt: &str) -> Option<String> {
+    let payload_b64 = jwt.split('.').nth(1)?;
+    let bytes = base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, payload_b64).ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    claims
+        .get("email")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn email_from_token_json(payload_bytes: &[u8]) -> Option<String> {
+    let payload: serde_json::Value = serde_json::from_slice(payload_bytes).ok()?;
+    if let Some(email) = payload
+        .get("id_token_email")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(email.to_string());
+    }
+    payload
+        .get("id_token")
+        .and_then(|value| value.as_str())
+        .and_then(email_from_jwt_claims)
+}
+
 pub fn refresh_token_from_live_stores(
     keychain_value: Option<&str>,
     jetski_file: Option<&str>,
@@ -97,6 +132,19 @@ pub fn refresh_token_from_live_stores(
         return Some(refresh_token);
     }
     jetski_file.and_then(refresh_token_from_jetski_file)
+}
+
+pub fn email_from_live_stores(
+    keychain_value: Option<&str>,
+    jetski_file: Option<&str>,
+) -> Option<String> {
+    if let Some(email) = keychain_value
+        .and_then(decode_keychain_json)
+        .and_then(|bytes| email_from_token_json(&bytes))
+    {
+        return Some(email);
+    }
+    jetski_file.and_then(|raw| email_from_token_json(raw.as_bytes()))
 }
 
 pub fn write_jetski_token_file(path: &Path, contents: &str) -> Result<(), String> {
@@ -417,6 +465,51 @@ mod tests {
         assert_eq!(payload["token"]["refresh_token"], "refresh");
         assert_eq!(payload["token"]["token_type"], "Bearer");
         assert_eq!(payload["auth_method"], "consumer");
+    }
+
+    #[test]
+    fn standalone_payloads_mark_aicode_sign_out_attempted() {
+        let kc = encode_keychain_value("access", "refresh", "2026-10-09T00:00:00Z", None);
+        let kc_bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            kc.trim_start_matches("go-keyring-base64:"),
+        )
+        .unwrap();
+        let kc_json: serde_json::Value = serde_json::from_slice(&kc_bytes).unwrap();
+        assert!(kc_json["aicode_scope_sign_out_attempted_at"].as_i64().is_some_and(|v| v > 0));
+
+        let jetski = encode_jetski_token_file("access", "refresh", "2026-10-09T00:00:00Z", None);
+        let jetski_json: serde_json::Value = serde_json::from_str(&jetski).unwrap();
+        assert!(jetski_json["aicode_scope_sign_out_attempted_at"].as_i64().is_some_and(|v| v > 0));
+    }
+
+    #[test]
+    fn live_store_email_extracts_id_token_email_or_jwt_claim() {
+        let payload = serde_json::json!({
+            "auth_method": "consumer",
+            "id_token_email": "User@Example.com",
+            "token": { "refresh_token": "rt" }
+        })
+        .to_string();
+        let encoded = format!(
+            "go-keyring-base64:{}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &payload)
+        );
+        assert_eq!(
+            email_from_live_stores(Some(&encoded), None).as_deref(),
+            Some("User@Example.com")
+        );
+
+        let claims = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            br#"{"email":"jwt@example.com"}"#,
+        );
+        let jwt = format!("hdr.{claims}.sig");
+        let jetski = encode_jetski_token_file("acc", "rt", "2026-10-09T00:00:00Z", Some(&jwt));
+        assert_eq!(
+            email_from_live_stores(None, Some(&jetski)).as_deref(),
+            Some("jwt@example.com")
+        );
     }
 
     #[test]

@@ -43,8 +43,7 @@ pub fn check_ide_account_change(app: &AppHandle) {
             return;
         };
         let previous_current_id = store.current_account_id().unwrap_or(None);
-        let live_token = crate::host::logged_in_refresh_token();
-        let _ = store.align_current_account(live_token.as_deref());
+        let has_live_token = crate::host::align_store_with_live_session(&mut store).unwrap_or(false);
         let current_id = store.current_account_id().unwrap_or(None);
 
         if previous_current_id != current_id {
@@ -58,7 +57,7 @@ pub fn check_ide_account_change(app: &AppHandle) {
                 } else {
                     None
                 }
-            } else if live_token.is_none() && previous_current_id.is_some() {
+            } else if !has_live_token && previous_current_id.is_some() {
                 Some(format!(
                     "{} đã đăng xuất tài khoản.",
                     crate::host::active_product_name()
@@ -87,7 +86,7 @@ pub fn check_and_refresh_current_account(app: &AppHandle) {
         let Ok(mut store) = state.store.lock() else {
             return;
         };
-        let _ = store.align_current_account(crate::host::logged_in_refresh_token().as_deref());
+        let _ = crate::host::align_store_with_live_session(&mut store);
         let enabled = store.read_auto_check_quota();
         let current_id = store.current_account_id().unwrap_or(None);
         (enabled, current_id)

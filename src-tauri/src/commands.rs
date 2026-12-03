@@ -9,8 +9,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::account_store::{AccountRecord, AccountStore};
 use crate::host::{
-    active_product_name, app_support_dir, apply_quota_refresh, exchange_auth_code,
-    fetch_quota_snapshot, fetch_user_email, logged_in_refresh_token, open_browser, GoogleRefresher,
+    active_product_name, align_store_with_live_session, app_support_dir, apply_quota_refresh,
+    exchange_auth_code, fetch_quota_snapshot, fetch_user_email, open_browser, GoogleRefresher,
     MacIdeProcess, MacIdeSession, MacTokenVault,
 };
 use crate::oauth::{build_auth_url, callback_page, oauth_client_from_env, parse_callback_request, OAUTH_WAIT_SECONDS};
@@ -59,7 +59,7 @@ struct SwitchPhaseEvent {
 #[tauri::command(async)]
 pub fn list_accounts(state: State<'_, AppState>) -> Result<AccountList, String> {
     let mut store = state.store.lock().map_err(|error| error.to_string())?;
-    store.align_current_account(logged_in_refresh_token().as_deref())?;
+    align_store_with_live_session(&mut store)?;
     Ok(AccountList {
         accounts: store.list_accounts()?,
         current_account_id: store.current_account_id()?,

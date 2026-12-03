@@ -94,6 +94,8 @@ struct QuotaSummaryBucket {
     remaining_fraction: Option<f64>,
     #[serde(rename = "resetTime")]
     reset_time: Option<String>,
+    #[serde(default)]
+    disabled: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -339,7 +341,7 @@ pub fn quota_rows_from_sources(
         if let Ok(catalog) = serde_json::from_str::<CatalogResponse>(models_body) {
             let discovered = discover_catalog_models(&catalog);
             if !discovered.is_empty() {
-                let mut rows = build_rows_for_models(&discovered, &groups);
+                let mut rows = build_rows_for_models(&discovered, &groups, Some(&catalog));
                 if !rows.is_empty() {
                     rows.extend(discover_locked_model_rows(&catalog));
                     return Ok(rows);
@@ -350,13 +352,47 @@ pub fn quota_rows_from_sources(
 
     let described_models = discover_models_from_descriptions(&groups);
     if !described_models.is_empty() {
-        let rows = build_rows_for_models(&described_models, &groups);
+        let rows = build_rows_for_models(&described_models, &groups, None);
         if !rows.is_empty() {
             return Ok(rows);
         }
     }
 
     Ok(group_quota_rows(&groups))
+}
+
+fn catalog_quota_row(
+    model: &DiscoveredModel,
+    catalog: &CatalogResponse,
+    is_primary: bool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<QuotaRow> {
+    let qi = model
+        .variant_ids
+        .iter()
+        .find_map(|id| catalog.models.get(id).and_then(|m| m.quota_info.as_ref()))?;
+    let reset_at = qi
+        .reset_time
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("")
+        .to_string();
+    if reset_at.is_empty() && qi.remaining_fraction.is_none() {
+        return None;
+    }
+    let window = infer_window_from_reset_at(&reset_at, now);
+    let percent_remaining = ((qi.remaining_fraction.unwrap_or(0.0) * 100.0).round() as i32)
+        .clamp(0, 100);
+    Some(QuotaRow {
+        model_name: model.display_name.clone(),
+        window,
+        percent_remaining,
+        reset_at,
+        pool_group: model.pool_kind.label().map(str::to_string),
+        is_primary,
+        disabled: false,
+    })
 }
 
 /// Builds quota rows purely from `fetchAvailableModels` when `retrieveUserQuotaSummary` is unavailable (e.g. 403).
@@ -368,36 +404,15 @@ pub fn quota_rows_from_catalog_only(models_body: &str) -> Result<Vec<QuotaRow>, 
     let now = chrono::Utc::now();
     let mut rows = Vec::new();
 
-    for model in discovered {
-        let quota_info = model
-            .variant_ids
-            .iter()
-            .find_map(|id| catalog.models.get(id).and_then(|m| m.quota_info.as_ref()));
-        let Some(qi) = quota_info else {
-            continue;
-        };
-        let reset_at = qi
-            .reset_time
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .unwrap_or("")
-            .to_string();
-        if reset_at.is_empty() && qi.remaining_fraction.is_none() {
-            continue;
+    for model in &discovered {
+        if let Some(row) = catalog_quota_row(
+            model,
+            &catalog,
+            primary_names.contains(&model.display_name),
+            now,
+        ) {
+            rows.push(row);
         }
-        let window = infer_window_from_reset_at(&reset_at, now);
-        let percent_remaining = ((qi.remaining_fraction.unwrap_or(0.0) * 100.0).round() as i32)
-            .clamp(0, 100);
-        rows.push(QuotaRow {
-            model_name: model.display_name.clone(),
-            window,
-            percent_remaining,
-            reset_at,
-            pool_group: model.pool_kind.label().map(str::to_string),
-            is_primary: primary_names.contains(&model.display_name),
-            disabled: false,
-        });
     }
 
     rows.extend(discover_locked_model_rows(&catalog));
@@ -424,6 +439,9 @@ fn parse_summary_groups(body_text: &str) -> Result<Vec<SummaryGroup>, String> {
     for group in summary.groups {
         let mut buckets = Vec::new();
         for bucket in group.buckets {
+            if bucket.disabled {
+                continue;
+            }
             let bucket_id = bucket.bucket_id.unwrap_or_default();
             let description = bucket.description.unwrap_or_default();
             let Some(window_name) = normalize_window(
@@ -433,10 +451,16 @@ fn parse_summary_groups(body_text: &str) -> Result<Vec<SummaryGroup>, String> {
             ) else {
                 continue;
             };
-            let Some(reset_at) = bucket.reset_time.filter(|value| !value.trim().is_empty()) else {
+            let reset_at = bucket
+                .reset_time
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            // Skip completely empty buckets; allow missing resetTime (when 100%) or missing remainingFraction (proto3 0.0).
+            if bucket.remaining_fraction.is_none() && reset_at.is_empty() {
                 continue;
-            };
-            // Proto3 omits numeric field `remainingFraction` when its value is 0.0.
+            }
             let remaining_fraction = bucket.remaining_fraction.unwrap_or(0.0);
             buckets.push(SummaryBucket {
                 bucket_id,
@@ -810,16 +834,26 @@ fn choose_primary_models(models: &[DiscoveredModel]) -> HashSet<String> {
     selected
 }
 
-fn build_rows_for_models(models: &[DiscoveredModel], groups: &[SummaryGroup]) -> Vec<QuotaRow> {
+fn build_rows_for_models(
+    models: &[DiscoveredModel],
+    groups: &[SummaryGroup],
+    catalog: Option<&CatalogResponse>,
+) -> Vec<QuotaRow> {
     let primary_names = choose_primary_models(models);
+    let now = chrono::Utc::now();
     let mut quota_rows = Vec::new();
     for model in models {
+        let is_primary = primary_names.contains(&model.display_name);
         let buckets = find_matching_buckets(model, groups);
         if buckets.is_empty() {
+            if let Some(cat) = catalog {
+                if let Some(row) = catalog_quota_row(model, cat, is_primary, now) {
+                    quota_rows.push(row);
+                }
+            }
             continue;
         }
         let mut seen_windows = HashSet::new();
-        let is_primary = primary_names.contains(&model.display_name);
         let pool_group = model.pool_kind.label().map(str::to_string);
         for bucket in buckets {
             if !seen_windows.insert(bucket.window_name.as_str()) {
@@ -1240,6 +1274,51 @@ mod tests {
 
         let rows_no_summary = quota_rows_from_catalog_only(models).unwrap();
         assert!(rows_no_summary.iter().any(|r| r.model_name == "Claude Sonnet 4.6 (Thinking)" && r.percent_remaining == 100));
+    }
+
+    #[test]
+    fn summary_buckets_without_reset_time_and_missing_pool_groups_fall_back_to_catalog_quota() {
+        let summary = r#"{
+          "groups": [{
+            "displayName": "Claude and GPT models",
+            "buckets": [
+              {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1},
+              {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1}
+            ]
+          }]
+        }"#;
+        let models = r#"{
+          "defaultAgentModelId": "claude-opus-5-5-low",
+          "agentModelSorts": [{
+            "displayName": "Recommended",
+            "groups": [{
+              "modelIds": ["claude-opus-5-5-low", "claude-opus-5-5-high", "claude-sonnet-5-5-medium"]
+            }]
+          }],
+          "groupedModels": {
+            "claude-opus-5-5": {
+              "displayName": "Claude Opus 5.5",
+              "supportedThinkingLevels": [{"thinkingSuffix": "low"}, {"thinkingSuffix": "high"}]
+            },
+            "claude-sonnet-5-5": {
+              "displayName": "Claude Sonnet 5.5",
+              "supportedThinkingLevels": [{"thinkingSuffix": "medium"}]
+            }
+          },
+          "models": {
+            "claude-opus-5-5-low": {"displayName": "Claude Opus 5.5 (Low)", "quotaInfo": {"remainingFraction": 1}},
+            "claude-opus-5-5-high": {"displayName": "Claude Opus 5.5 (High)", "quotaInfo": {"remainingFraction": 1}},
+            "claude-sonnet-5-5-medium": {"displayName": "Claude Sonnet 5.5 (Medium)", "quotaInfo": {"remainingFraction": 1}},
+            "gemini-3.5-flash-lite": {"displayName": "Gemini 3.5 Flash Lite", "recommended": true, "quotaInfo": {"remainingFraction": 0.44048786, "resetTime": "2026-12-03T06:56:43Z"}},
+            "gemini-3.1-flash-lite": {"displayName": "Gemini 3.1 Flash Lite", "recommended": true, "quotaInfo": {"remainingFraction": 0.44048786, "resetTime": "2026-12-03T06:56:43Z"}}
+          }
+        }"#;
+
+        let rows = quota_rows_from_sources(Some(models), summary).unwrap();
+        assert!(rows.iter().any(|r| r.model_name == "Claude Opus 5.5" && r.window == "5h" && r.percent_remaining == 100));
+        assert!(rows.iter().any(|r| r.model_name == "Claude Opus 5.5" && r.window == "weekly" && r.percent_remaining == 100));
+        assert!(rows.iter().any(|r| r.model_name == "Claude Sonnet 5.5" && r.window == "5h" && r.percent_remaining == 100));
+        assert!(rows.iter().any(|r| r.model_name == "Gemini 3.5 Flash Lite" && r.percent_remaining == 44));
     }
 
     #[test]

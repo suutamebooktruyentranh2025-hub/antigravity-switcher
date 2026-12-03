@@ -132,16 +132,39 @@ impl<V: TokenVault> AccountStore<V> {
         .map_err(|error| error.to_string())
     }
 
-    pub fn align_current_account(&mut self, refresh_token: Option<&str>) -> Result<(), String> {
+    pub fn align_current_session(
+        &mut self,
+        refresh_token: Option<&str>,
+        live_email: Option<&str>,
+    ) -> Result<(), String> {
         let Some(refresh_token) = refresh_token.map(str::trim).filter(|value| !value.is_empty()) else {
             return Ok(());
         };
         self.backfill_missing_fingerprints()?;
         let live_fingerprint = token_fingerprint(refresh_token);
-        let matched_id = self.list_accounts()?.into_iter().find_map(|record| {
+        let records = self.list_accounts()?;
+        let mut matched_id = records.iter().find_map(|record| {
             (!record.token_fingerprint.is_empty() && record.token_fingerprint == live_fingerprint)
-                .then_some(record.id)
+                .then_some(record.id.clone())
         });
+        if matched_id.is_none() {
+            if let Some(clean_email) = live_email.map(str::trim).filter(|value| !value.is_empty()) {
+                if let Some(mut record) = records
+                    .into_iter()
+                    .find(|record| record.email.eq_ignore_ascii_case(clean_email))
+                {
+                    // Adopt a re-authenticated/rotated token created inside the IDE so the
+                    // active card stays synced and subsequent switches use the newer token.
+                    self.token_vault
+                        .save_refresh_token(&record.id, refresh_token)?;
+                    record.token_fingerprint = live_fingerprint;
+                    record.needs_relogin = false;
+                    record.last_error = None;
+                    self.write_record(&record)?;
+                    matched_id = Some(record.id);
+                }
+            }
+        }
         let mut index = self.read_index()?;
         if index.current_account_id == matched_id {
             return Ok(());
@@ -433,7 +456,7 @@ mod tests {
         let mut store = temp_store();
         let created = store.upsert_account("ada@example.com", "refresh-token").unwrap();
         store.token_vault.fail_load = true;
-        store.align_current_account(Some("refresh-token")).unwrap();
+        store.align_current_session(Some("refresh-token"), None).unwrap();
         assert_eq!(store.current_account_id().unwrap().as_deref(), Some(created.id.as_str()));
         assert_eq!(store.token_vault.load_count.get(), 0);
         let _ = fs::remove_dir_all(store.root_dir());
@@ -446,13 +469,42 @@ mod tests {
         let mut record = store.read_record(&created.id).unwrap();
         record.token_fingerprint.clear();
         store.write_record(&record).unwrap();
-        store.align_current_account(Some("refresh-token")).unwrap();
+        store.align_current_session(Some("refresh-token"), None).unwrap();
         assert_eq!(store.current_account_id().unwrap().as_deref(), Some(created.id.as_str()));
         assert!(!store.read_record(&created.id).unwrap().token_fingerprint.is_empty());
         let reads_after_backfill = store.token_vault.load_count.get();
         store.token_vault.fail_load = true;
-        store.align_current_account(Some("other-token")).unwrap();
+        store.align_current_session(Some("other-token"), None).unwrap();
         assert_eq!(store.token_vault.load_count.get(), reads_after_backfill);
+        assert_eq!(store.current_account_id().unwrap(), None);
+        let _ = fs::remove_dir_all(store.root_dir());
+    }
+
+    #[test]
+    fn align_current_session_adopts_rotated_token_by_email() {
+        let mut store = temp_store();
+        let mut created = store.upsert_account("linhnv2590@gmail.com", "old-refresh-token").unwrap();
+        created.needs_relogin = true;
+        created.last_error = Some("Phiên hết hạn".into());
+        store.save_record(&created).unwrap();
+
+        store
+            .align_current_session(Some("new-refresh-token"), Some("LinhNV2590@gmail.com"))
+            .unwrap();
+
+        assert_eq!(
+            store.current_account_id().unwrap().as_deref(),
+            Some(created.id.as_str())
+        );
+        assert_eq!(store.load_refresh_token(&created.id).unwrap(), "new-refresh-token");
+        let updated = store.read_record(&created.id).unwrap();
+        assert_eq!(updated.token_fingerprint, token_fingerprint("new-refresh-token"));
+        assert!(!updated.needs_relogin);
+        assert_eq!(updated.last_error, None);
+
+        store
+            .align_current_session(Some("unknown-token"), Some("other@example.com"))
+            .unwrap();
         assert_eq!(store.current_account_id().unwrap(), None);
         let _ = fs::remove_dir_all(store.root_dir());
     }

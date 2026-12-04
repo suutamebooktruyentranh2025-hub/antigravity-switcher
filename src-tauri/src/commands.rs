@@ -67,6 +67,31 @@ pub fn refresh_all_cooldown_remaining(
 pub struct AccountList {
     pub accounts: Vec<AccountRecord>,
     pub current_account_id: Option<String>,
+    pub ide_running: bool,
+}
+
+#[derive(Serialize)]
+pub struct RefreshAllResult {
+    pub accounts: Vec<AccountRecord>,
+    pub failed_count: usize,
+    pub error_summary: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RefreshAllFailureSummary {
+    failed_count: usize,
+    error_summary: Option<String>,
+}
+
+fn summarize_refresh_all_failures(
+    _success_count: usize,
+    failed_count: usize,
+    first_error: Option<String>,
+) -> RefreshAllFailureSummary {
+    RefreshAllFailureSummary {
+        failed_count,
+        error_summary: if failed_count > 0 { first_error } else { None },
+    }
 }
 
 #[derive(Serialize)]
@@ -83,11 +108,16 @@ struct SwitchPhaseEvent {
 
 #[tauri::command(async)]
 pub fn list_accounts(state: State<'_, AppState>) -> Result<AccountList, String> {
-    let mut store = state.store.lock().map_err(|error| error.to_string())?;
-    align_store_with_live_session(&mut store)?;
+    align_store_with_live_session(&state.store)?;
+    let (accounts, current_account_id) = {
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        (store.list_accounts()?, store.current_account_id()?)
+    };
+    let ide_running = crate::host::any_antigravity_process_running();
     Ok(AccountList {
-        accounts: store.list_accounts()?,
-        current_account_id: store.current_account_id()?,
+        accounts,
+        current_account_id,
+        ide_running,
     })
 }
 
@@ -166,19 +196,68 @@ pub fn finish_oauth_login(app: AppHandle, state: State<'_, AppState>) -> Result<
     Ok(record)
 }
 
+fn refresh_current_account_deduped<V: crate::account_store::TokenVault>(
+    store: &std::sync::Mutex<crate::account_store::AccountStore<V>>,
+    account_id: &str,
+) -> Result<AccountRecord, String> {
+    let before_refreshed_at = {
+        let guard = store.lock().map_err(|error| error.to_string())?;
+        guard
+            .read_record(account_id)
+            .ok()
+            .and_then(|record| record.quota_refreshed_at)
+    };
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        if let Some(_guard) = crate::scheduler::active_refresh_gate().try_acquire() {
+            let existing = {
+                let guard = store.lock().map_err(|error| error.to_string())?;
+                guard.read_record(account_id)?
+            };
+            if existing.quota_refreshed_at != before_refreshed_at {
+                return Ok(existing);
+            }
+            return apply_quota_refresh(store, account_id);
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            let guard = store.lock().map_err(|error| error.to_string())?;
+            return guard.read_record(account_id);
+        };
+        if remaining.is_zero() {
+            let guard = store.lock().map_err(|error| error.to_string())?;
+            return guard.read_record(account_id);
+        }
+        let _ = crate::scheduler::active_refresh_gate().wait_until_idle(remaining);
+    }
+}
+
 #[tauri::command(async)]
 pub fn refresh_account(app: AppHandle, account_id: String, state: State<'_, AppState>) -> Result<AccountRecord, String> {
-    let record = apply_quota_refresh(&state.store, &account_id);
+    let is_current = {
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        store
+            .current_account_id()
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(account_id.as_str())
+    };
+
+    let record = if is_current {
+        refresh_current_account_deduped(&state.store, &account_id)
+    } else {
+        apply_quota_refresh(&state.store, &account_id)
+    };
     crate::tray::refresh(&app);
     record
 }
 
 #[tauri::command(async)]
-pub fn refresh_all_accounts(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<AccountRecord>, String> {
-    let (account_ids, safe_mode) = {
+pub fn refresh_all_accounts(app: AppHandle, state: State<'_, AppState>) -> Result<RefreshAllResult, String> {
+    let (account_ids, current_account_id, safe_mode) = {
         let store = state.store.lock().map_err(|error| error.to_string())?;
         let ids = store.list_accounts()?.into_iter().map(|record| record.id).collect::<Vec<_>>();
-        (ids, store.read_safe_mode())
+        (ids, store.current_account_id().ok().flatten(), store.read_safe_mode())
     };
     if !account_ids.is_empty() {
         let last_guard = state.last_refresh_all.lock().map_err(|error| error.to_string())?;
@@ -196,31 +275,54 @@ pub fn refresh_all_accounts(app: AppHandle, state: State<'_, AppState>) -> Resul
             ));
         }
     }
-    let mut records = Vec::new();
+    let mut success_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut first_error = None;
     for (idx, account_id) in account_ids.iter().enumerate() {
         if safe_mode && idx > 0 {
             std::thread::sleep(SAFE_MODE_REFRESH_DELAY);
         }
-        match apply_quota_refresh(&state.store, account_id) {
-            Ok(record) => records.push(record),
-            Err(error) => {
-                if !records.is_empty() {
-                    if let Ok(mut last_guard) = state.last_refresh_all.lock() {
-                        *last_guard = Some(Instant::now());
+        let is_current = current_account_id.as_deref() == Some(account_id.as_str());
+        let outcome = if is_current {
+            refresh_current_account_deduped(&state.store, account_id)
+        } else {
+            apply_quota_refresh(&state.store, account_id)
+        };
+        match outcome {
+            Ok(record) => {
+                if let Some(err) = record.last_error.clone() {
+                    failed_count += 1;
+                    if first_error.is_none() {
+                        first_error = Some(err);
                     }
+                } else {
+                    success_count += 1;
                 }
-                crate::tray::refresh(&app);
-                return Err(error);
+            }
+            Err(error) => {
+                failed_count += 1;
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
             }
         }
     }
-    if !records.is_empty() {
+    if success_count > 0 {
         if let Ok(mut last_guard) = state.last_refresh_all.lock() {
             *last_guard = Some(Instant::now());
         }
     }
     crate::tray::refresh(&app);
-    Ok(records)
+    let accounts = {
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        store.list_accounts()?
+    };
+    let summary = summarize_refresh_all_failures(success_count, failed_count, first_error);
+    Ok(RefreshAllResult {
+        accounts,
+        failed_count: summary.failed_count,
+        error_summary: summary.error_summary,
+    })
 }
 
 #[tauri::command(async)]
@@ -532,5 +634,16 @@ mod tests {
         assert!(!is_allowed_external_url("http://myaccount.google.com/permissions"));
         assert!(!is_allowed_external_url("file:///etc/passwd"));
         assert!(!is_allowed_external_url("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn refresh_all_summary_reports_partial_failures_cleanly() {
+        let ok = summarize_refresh_all_failures(3, 0, None);
+        assert_eq!(ok.failed_count, 0);
+        assert_eq!(ok.error_summary, None);
+
+        let partial = summarize_refresh_all_failures(2, 1, Some("timeout".to_string()));
+        assert_eq!(partial.failed_count, 1);
+        assert_eq!(partial.error_summary.as_deref(), Some("timeout"));
     }
 }

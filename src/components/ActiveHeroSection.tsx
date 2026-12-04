@@ -20,13 +20,17 @@ interface ActiveHeroSectionProps {
   controls_locked: boolean;
   is_current_refreshing: boolean;
   hero_copied: boolean;
+  ide_running: boolean;
+  auto_check_quota: boolean;
   auto_check_interval_minutes: number;
   safe_mode: boolean;
+  best_reserve: { account: AccountRecord; percent: number } | null;
   on_copy_email: (email: string) => void;
   on_refresh_one: (account_id: string) => void;
   on_open_models: (account_id: string) => void;
   on_edit_meta: (account: AccountRecord) => void;
   on_start_oauth: () => void;
+  on_switch_reserve: (account: AccountRecord) => void;
 }
 
 export function ActiveHeroSection({
@@ -38,13 +42,17 @@ export function ActiveHeroSection({
   controls_locked,
   is_current_refreshing,
   hero_copied,
+  ide_running,
+  auto_check_quota,
   auto_check_interval_minutes,
   safe_mode,
+  best_reserve,
   on_copy_email,
   on_refresh_one,
   on_open_models,
   on_edit_meta,
   on_start_oauth,
+  on_switch_reserve,
 }: ActiveHeroSectionProps) {
   const t = (key: Parameters<typeof translate>[1], values?: Record<string, string>) =>
     translate(locale, key, values);
@@ -134,8 +142,23 @@ export function ActiveHeroSection({
             ) : null}
             {is_current_critical ? (
               <div className="critical-quota-banner" role="alert">
-                <span className="critical-quota-icon">🚨</span>
-                <span>{t("quota_critical_warning")}</span>
+                <div className="critical-quota-text">
+                  <span className="critical-quota-icon">🚨</span>
+                  <span>{t("quota_critical_warning")}</span>
+                </div>
+                {best_reserve ? (
+                  <button
+                    type="button"
+                    className="critical-quick-switch-btn"
+                    disabled={controls_locked}
+                    onClick={() => on_switch_reserve(best_reserve.account)}
+                  >
+                    {t("quick_switch_reserve", {
+                      label: best_reserve.account.label?.trim() || best_reserve.account.email.split("@")[0],
+                      pct: String(best_reserve.percent),
+                    })}
+                  </button>
+                ) : null}
               </div>
             ) : null}
             {current_account.needs_relogin ? (
@@ -195,14 +218,20 @@ export function ActiveHeroSection({
         <div className="bento-telemetry-metrics">
           <div className="bento-metric-row">
             <span className="bento-metric-label">Antigravity IDE</span>
-            <span className="bento-metric-value active-val">
-              <span className="pulse-dot-sm" aria-hidden="true" />
-              {t("ide_running_status")}
+            <span className={`bento-metric-value ${ide_running ? "active-val" : "stopped-val"}`}>
+              <span className={ide_running ? "pulse-dot-sm" : "stopped-dot-sm"} aria-hidden="true" />
+              {ide_running ? t("ide_running_status") : t("ide_stopped_status")}
             </span>
           </div>
           <div className="bento-metric-row">
             <span className="bento-metric-label">{t("auto_check_quota")}</span>
-            <span className="bento-metric-value mono">{auto_check_interval_minutes}m</span>
+            <span className="bento-metric-value mono">
+              {!auto_check_quota
+                ? t("auto_check_off")
+                : ide_running
+                  ? `${auto_check_interval_minutes}m`
+                  : t("auto_check_paused")}
+            </span>
           </div>
           <div className="bento-metric-row">
             <span className="bento-metric-label">{t("available_accounts")}</span>

@@ -39,8 +39,10 @@ import {
 } from "./colorScheme";
 import { copyLinkMessageKey, copyLinkPhaseAfterWrite, type CopyLinkPhase } from "./copyLink";
 import {
+  bestReserveAccount,
   countTiers,
   isRapidSwitch,
+  minPercentForWindow,
   sortAccounts,
   visibleAccounts,
   type AccountRecord,
@@ -109,6 +111,7 @@ interface PendingSwitchConfirm {
 export function App() {
   const [accounts, setAccounts] = useState<AccountRecord[]>([]);
   const [current_account_id, setCurrentAccountId] = useState<string | null>(null);
+  const [ide_running, setIdeRunning] = useState(true);
   const [search_query, setSearchQuery] = useState("");
   const [quota_window, setQuotaWindow] = useState<QuotaWindow>(storedQuotaWindow);
   const [tier_filter, setTierFilter] = useState<TierFilter>("ALL");
@@ -163,6 +166,7 @@ export function App() {
     const list = await listAccounts();
     setAccounts(list.accounts);
     setCurrentAccountId(list.current_account_id);
+    setIdeRunning(list.ide_running);
   }
 
   function showGlobalNotice(message: string) {
@@ -378,8 +382,19 @@ export function App() {
     setManualRefreshingId("all");
     setGlobalNotice(null);
     try {
-      const next_accounts = await refreshAllAccounts();
-      setAccounts(next_accounts);
+      const result = await refreshAllAccounts();
+      setAccounts(result.accounts);
+      if (result.failed_count > 0) {
+        const ok = Math.max(0, result.accounts.length - result.failed_count);
+        const summary = t("refresh_all_partial_failure", {
+          ok: String(ok),
+          total: String(result.accounts.length),
+          failed: String(result.failed_count),
+        });
+        showGlobalNotice(
+          result.error_summary ? `${summary} ${localizeHostMessage(locale, result.error_summary)}` : summary,
+        );
+      }
     } catch (error) {
       const parsed = parseCommandError(error);
       showGlobalNotice(localizeHostMessage(locale, parsed.message));
@@ -630,13 +645,21 @@ export function App() {
           controls_locked={controls_locked}
           is_current_refreshing={is_current_refreshing}
           hero_copied={hero_copied}
+          ide_running={ide_running}
+          auto_check_quota={auto_check_quota}
           auto_check_interval_minutes={auto_check_interval_minutes}
           safe_mode={safe_mode}
+          best_reserve={(() => {
+            const candidate = bestReserveAccount(accounts, current_account_id, "5h");
+            const percent = candidate ? minPercentForWindow(candidate, "5h") : null;
+            return candidate && percent !== null ? { account: candidate, percent } : null;
+          })()}
           on_copy_email={(email) => void onCopyHeroEmail(email)}
           on_refresh_one={(account_id) => void onRefreshOne(account_id)}
           on_open_models={(account_id) => setModelsModalAccountId(account_id)}
           on_edit_meta={(account) => setMetaModalAccount(account)}
           on_start_oauth={() => void onStartOAuth()}
+          on_switch_reserve={requestSwitch}
         />
       ) : null}
 

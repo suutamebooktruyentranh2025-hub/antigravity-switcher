@@ -7,6 +7,13 @@ import type { AccountRecord } from "./filterAccounts";
 export interface AccountList {
   accounts: AccountRecord[];
   current_account_id: string | null;
+  ide_running: boolean;
+}
+
+export interface RefreshAllResult {
+  accounts: AccountRecord[];
+  failed_count: number;
+  error_summary: string | null;
 }
 
 export interface OAuthStart {
@@ -97,7 +104,7 @@ export async function setUiLocale(locale: string): Promise<void> {
 
 export async function listAccounts(): Promise<AccountList> {
   if (!tauriReady()) {
-    return { accounts: preview_accounts, current_account_id: preview_current_id };
+    return { accounts: preview_accounts, current_account_id: preview_current_id, ide_running: true };
   }
   return invoke<AccountList>("list_accounts");
 }
@@ -123,11 +130,11 @@ export async function refreshAccount(account_id: string): Promise<AccountRecord>
   return invoke<AccountRecord>("refresh_account", { accountId: account_id });
 }
 
-export async function refreshAllAccounts(): Promise<AccountRecord[]> {
+export async function refreshAllAccounts(): Promise<RefreshAllResult> {
   if (!tauriReady()) {
-    return preview_accounts;
+    return { accounts: preview_accounts, failed_count: 0, error_summary: null };
   }
-  return invoke<AccountRecord[]>("refresh_all_accounts");
+  return invoke<RefreshAllResult>("refresh_all_accounts");
 }
 
 export async function switchAccount(account_id: string): Promise<AccountRecord> {

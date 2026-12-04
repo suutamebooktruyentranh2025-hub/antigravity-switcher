@@ -10,9 +10,10 @@ use crate::quota_refresh::{commit_quota_outcome, QuotaOutcome, QuotaResult, Refr
 use crate::oauth::oauth_client_from_env;
 use crate::quota::{
     antigravity_user_agent, classify_refresh_failure, fetch_available_models_body,
-    load_code_assist_body, parse_load_code_assist, quota_rows_from_catalog_only,
-    quota_rows_from_sources, retrieve_user_quota_summary_body, QuotaRow, RefreshFailure,
-    ANTIGRAVITY_CLIENT_VERSION, MODEL_CATALOG_HOSTS, QUOTA_SUMMARY_HOSTS, TIER_HOSTS,
+    load_code_assist_body, parse_agy_version_json, parse_load_code_assist,
+    quota_rows_from_catalog_only, quota_rows_from_sources, retrieve_user_quota_summary_body,
+    QuotaRow, RefreshFailure, ANTIGRAVITY_CLIENT_VERSION, ANTIGRAVITY_CLI_VERSION,
+    MODEL_CATALOG_HOSTS, QUOTA_SUMMARY_HOSTS, TIER_HOSTS,
 };
 use crate::session::{
     decode_standalone_backup, email_from_live_stores, encode_jetski_token_file,
@@ -808,20 +809,21 @@ pub fn fetch_user_email(access_token: &str) -> Result<String, String> {
 pub fn fetch_quota_snapshot(access_token: &str) -> Result<(Vec<QuotaRow>, Option<String>), String> {
     let client = http_client()?;
     let client_version = active_client_version();
-    let (tier, project_id) = fetch_code_assist_info(&client, access_token, &client_version);
+    let cli_version = active_cli_version();
+    let (tier, project_id) = fetch_code_assist_info(&client, access_token, &client_version, &cli_version);
     let summary_result = post_cloud_code_json(
         &client,
         access_token,
         &QUOTA_SUMMARY_HOSTS,
         &retrieve_user_quota_summary_body(project_id.as_deref()),
-        &client_version,
+        &cli_version,
     );
     let models_result = post_cloud_code_json(
         &client,
         access_token,
         &MODEL_CATALOG_HOSTS,
         &fetch_available_models_body(project_id.as_deref()),
-        &client_version,
+        &cli_version,
     );
     let quota_rows = match (summary_result, models_result) {
         (Ok(summary_body), models_res) => {
@@ -835,8 +837,13 @@ pub fn fetch_quota_snapshot(access_token: &str) -> Result<(Vec<QuotaRow>, Option
 
 #[cfg(not(target_os = "windows"))]
 fn active_client_version() -> String {
-    read_bundle_version(launch_path(installed_switch_process()))
-        .unwrap_or_else(|| ANTIGRAVITY_CLIENT_VERSION.to_string())
+    static CLIENT_VERSION: OnceLock<String> = OnceLock::new();
+    CLIENT_VERSION
+        .get_or_init(|| {
+            read_bundle_version(launch_path(installed_switch_process()))
+                .unwrap_or_else(|| ANTIGRAVITY_CLIENT_VERSION.to_string())
+        })
+        .clone()
 }
 
 #[cfg(target_os = "windows")]
@@ -844,12 +851,29 @@ fn active_client_version() -> String {
     ANTIGRAVITY_CLIENT_VERSION.to_string()
 }
 
+fn active_cli_version() -> String {
+    static CLI_VERSION: OnceLock<String> = OnceLock::new();
+    CLI_VERSION
+        .get_or_init(|| {
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from);
+            home.and_then(|dir| {
+                let path = dir.join(".gemini").join("bin").join("agy.version.json");
+                std::fs::read_to_string(path).ok()
+            })
+            .and_then(|body| parse_agy_version_json(&body))
+            .unwrap_or_else(|| ANTIGRAVITY_CLI_VERSION.to_string())
+        })
+        .clone()
+}
+
 fn post_cloud_code_json(
     client: &reqwest::blocking::Client,
     access_token: &str,
     endpoints: &[&str],
     body: &serde_json::Value,
-    client_version: &str,
+    cli_version: &str,
 ) -> Result<String, String> {
     let mut last_error = "Không gọi được hạn mức.".to_string();
     for endpoint in endpoints {
@@ -858,7 +882,7 @@ fn post_cloud_code_json(
             .bearer_auth(access_token)
             .header(
                 reqwest::header::USER_AGENT,
-                antigravity_user_agent(client_version),
+                antigravity_user_agent(cli_version),
             )
             .json(body)
             .send()
@@ -982,6 +1006,7 @@ fn fetch_code_assist_info(
     client: &reqwest::blocking::Client,
     access_token: &str,
     client_version: &str,
+    cli_version: &str,
 ) -> (Option<String>, Option<String>) {
     for endpoint in TIER_HOSTS {
         let Ok(response) = client
@@ -989,7 +1014,7 @@ fn fetch_code_assist_info(
             .bearer_auth(access_token)
             .header(
                 reqwest::header::USER_AGENT,
-                antigravity_user_agent(client_version),
+                antigravity_user_agent(cli_version),
             )
             .json(&load_code_assist_body(client_version))
             .send()
@@ -1289,14 +1314,18 @@ pub fn logged_in_session() -> Option<(String, Option<String>)> {
 }
 
 pub fn align_store_with_live_session<V: TokenVault>(
-    store: &mut AccountStore<V>,
+    store: &Mutex<AccountStore<V>>,
 ) -> Result<bool, String> {
-    static RESOLVED_LIVE_EMAIL: OnceLock<Mutex<Option<(String, Option<String>)>>> = OnceLock::new();
+    static RESOLVED_LIVE_EMAIL: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
     let Some((live_token, offline_email)) = logged_in_session() else {
         return Ok(false);
     };
-    store.align_current_session(Some(&live_token), offline_email.as_deref())?;
-    if store.current_account_id()?.is_none() && offline_email.is_none() {
+    let needs_email = {
+        let mut guard = store.lock().map_err(|error| error.to_string())?;
+        guard.align_current_session(Some(&live_token), offline_email.as_deref())?;
+        guard.current_account_id()?.is_none() && offline_email.is_none()
+    };
+    if needs_email {
         let live_fp = token_fingerprint(&live_token);
         let cache = RESOLVED_LIVE_EMAIL.get_or_init(|| Mutex::new(None));
         let cached_email = cache
@@ -1309,19 +1338,24 @@ pub fn align_store_with_live_session<V: TokenVault>(
                     .map(|(_, email)| email.clone())
             });
         let resolved_email = match cached_email {
-            Some(email) => email,
+            Some(email) => Some(email),
             None => {
                 let fetched = refresh_access_session(&live_token)
                     .ok()
                     .and_then(|fresh| fetch_user_email(&fresh.access_token).ok());
-                if let Ok(mut guard) = cache.lock() {
-                    *guard = Some((live_fp, fetched.clone()));
+                if let Some(ref email) = fetched {
+                    if let Ok(mut guard) = cache.lock() {
+                        *guard = Some((live_fp, email.clone()));
+                    }
                 }
                 fetched
             }
         };
         if let Some(email) = resolved_email {
-            store.align_current_session(Some(&live_token), Some(&email))?;
+            if logged_in_session().is_some_and(|(current_tok, _)| current_tok == live_token) {
+                let mut guard = store.lock().map_err(|error| error.to_string())?;
+                guard.align_current_session(Some(&live_token), Some(&email))?;
+            }
         }
     }
     Ok(true)

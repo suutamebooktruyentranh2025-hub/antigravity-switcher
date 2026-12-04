@@ -1,17 +1,83 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::commands::AppState;
 use crate::host::apply_quota_refresh;
-use crate::switcher::SwitchGuard;
 use crate::tray::account_warning_status;
 
 pub const ACTIVE_REFRESH_TTL: Duration = Duration::from_secs(60);
 
-static ACTIVE_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+pub struct ActiveRefreshGate {
+    state: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl ActiveRefreshGate {
+    pub const fn new() -> Self {
+        Self {
+            state: Mutex::new(false),
+            cvar: Condvar::new(),
+        }
+    }
+
+    pub fn try_acquire(&self) -> Option<ActiveRefreshGuard<'_>> {
+        let mut in_flight = self.state.lock().ok()?;
+        if *in_flight {
+            return None;
+        }
+        *in_flight = true;
+        Some(ActiveRefreshGuard { gate: self })
+    }
+
+    pub fn is_in_flight(&self) -> bool {
+        self.state.lock().map(|guard| *guard).unwrap_or(false)
+    }
+
+    pub fn wait_until_idle(&self, timeout: Duration) -> bool {
+        let Ok(mut in_flight) = self.state.lock() else {
+            return true;
+        };
+        let deadline = Instant::now() + timeout;
+        while *in_flight {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let Ok((guard, wait_res)) = self.cvar.wait_timeout(in_flight, remaining) else {
+                return false;
+            };
+            in_flight = guard;
+            if wait_res.timed_out() && *in_flight {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub struct ActiveRefreshGuard<'a> {
+    gate: &'a ActiveRefreshGate,
+}
+
+impl Drop for ActiveRefreshGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut in_flight) = self.gate.state.lock() {
+            *in_flight = false;
+            self.gate.cvar.notify_all();
+        }
+    }
+}
+
+static ACTIVE_REFRESH_GATE: ActiveRefreshGate = ActiveRefreshGate::new();
 static LAST_OPEN_REFRESH_ATTEMPT: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+static LAST_IDE_RUNNING: OnceLock<Mutex<Option<bool>>> = OnceLock::new();
+
+pub fn active_refresh_gate() -> &'static ActiveRefreshGate {
+    &ACTIVE_REFRESH_GATE
+}
 
 fn last_open_refresh_attempt() -> &'static Mutex<Option<(String, Instant)>> {
     LAST_OPEN_REFRESH_ATTEMPT.get_or_init(|| Mutex::new(None))
@@ -133,12 +199,17 @@ fn auto_check_wait(app: &AppHandle) -> Duration {
 
 pub fn check_ide_account_change(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let (changed, notification_msg) = {
-        let Ok(mut store) = state.store.lock() else {
+    let previous_current_id = {
+        let Ok(store) = state.store.lock() else {
             return;
         };
-        let previous_current_id = store.current_account_id().unwrap_or(None);
-        let has_live_token = crate::host::align_store_with_live_session(&mut store).unwrap_or(false);
+        store.current_account_id().unwrap_or(None)
+    };
+    let has_live_token = crate::host::align_store_with_live_session(&state.store).unwrap_or(false);
+    let (changed, notification_msg) = {
+        let Ok(store) = state.store.lock() else {
+            return;
+        };
         let current_id = store.current_account_id().unwrap_or(None);
 
         if previous_current_id != current_id {
@@ -166,12 +237,26 @@ pub fn check_ide_account_change(app: &AppHandle) {
         }
     };
 
+    let ide_running = crate::host::any_antigravity_process_running();
+    let ide_changed = LAST_IDE_RUNNING
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .map(|mut guard| {
+            let prev = *guard;
+            *guard = Some(ide_running);
+            prev.is_some_and(|was_running| was_running != ide_running)
+        })
+        .unwrap_or(false);
+
     if changed {
         crate::tray::refresh(app);
         let _ = app.emit("accounts-changed", ());
         if let Some(msg) = notification_msg {
             crate::notify::send_notification("Antigravity Switcher", &msg);
         }
+    } else if ide_changed {
+        let _ = app.emit("accounts-changed", ());
     }
 }
 
@@ -196,16 +281,16 @@ pub fn check_and_refresh_current_account(app: &AppHandle) {
 }
 
 fn run_active_account_refresh(app: &AppHandle, ttl: Option<Duration>) {
-    let Some(_guard) = SwitchGuard::acquire(&ACTIVE_REFRESH_IN_FLIGHT) else {
+    let Some(_guard) = active_refresh_gate().try_acquire() else {
         return;
     };
 
     let state = app.state::<AppState>();
+    let _ = crate::host::align_store_with_live_session(&state.store);
     let target_account_id = {
-        let Ok(mut store) = state.store.lock() else {
+        let Ok(store) = state.store.lock() else {
             return;
         };
-        let _ = crate::host::align_store_with_live_session(&mut store);
         let Some(account_id) = store.current_account_id().unwrap_or(None) else {
             return;
         };
@@ -255,7 +340,7 @@ pub fn refresh_current_account_if_stale(app: &AppHandle, ttl: Duration) {
 }
 
 pub fn trigger_refresh_if_stale(app: &AppHandle) {
-    if ACTIVE_REFRESH_IN_FLIGHT.load(Ordering::SeqCst) {
+    if active_refresh_gate().is_in_flight() {
         return;
     }
     let app = app.clone();
@@ -267,6 +352,7 @@ pub fn trigger_refresh_if_stale(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::switcher::SwitchGuard;
     use std::time::Instant;
 
     #[test]
@@ -371,5 +457,23 @@ mod tests {
             t0 + Duration::from_secs(60),
             ttl
         ));
+    }
+
+    #[test]
+    fn active_refresh_gate_deduplicates_and_wakes_waiters_on_drop() {
+        let gate = Arc::new(ActiveRefreshGate::new());
+        let guard = gate.try_acquire().expect("first acquire succeeds");
+        assert!(gate.is_in_flight());
+        assert!(gate.try_acquire().is_none());
+
+        let gate_waiter = Arc::clone(&gate);
+        let handle = std::thread::spawn(move || gate_waiter.wait_until_idle(Duration::from_secs(2)));
+
+        std::thread::sleep(Duration::from_millis(25));
+        drop(guard);
+
+        assert!(handle.join().unwrap());
+        assert!(!gate.is_in_flight());
+        assert!(gate.try_acquire().is_some());
     }
 }

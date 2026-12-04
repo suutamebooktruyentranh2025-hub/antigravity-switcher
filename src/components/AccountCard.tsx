@@ -1,4 +1,5 @@
 import {
+  formatResetCountdown,
   isAccountCritical,
   primaryRowsForWindow,
   quotaTone,
@@ -147,6 +148,7 @@ export function AccountGridCard({
         <div className="bento-mini-quotas">
           {quota_rows.map((row) => {
             const tone = quotaTone(row.percent_remaining);
+            const countdown = formatResetCountdown(row.reset_at, now_ms);
             return (
               <div className={`bento-mini-bar ${tone}`} key={`${row.model_name}-${row.window}-${row.reset_at}`}>
                 <div className="bento-mini-bar-labels">
@@ -156,7 +158,10 @@ export function AccountGridCard({
                   >
                     {row.model_name}
                   </span>
-                  <span className="bento-mini-pct mono">{row.percent_remaining}%</span>
+                  <span className="bento-mini-meta">
+                    {countdown ? <span className="bento-mini-reset mono">{countdown}</span> : null}
+                    <span className="bento-mini-pct mono">{row.percent_remaining}%</span>
+                  </span>
                 </div>
                 <div className="bento-mini-track">
                   <div
@@ -223,7 +228,7 @@ export function AccountListRow({
 }: Omit<AccountCardProps, "relaunch_account_id" | "on_relaunch">) {
   const t = (key: MessageKey, values?: Record<string, string>) => translate(locale, key, values);
   const all_rows = rowsForWindow(account, quota_window);
-  const quota_rows = primaryRowsForWindow(account, quota_window, 3);
+  const quota_rows = primaryRowsForWindow(account, quota_window, 4);
   const extra_model_count = Math.max(0, all_rows.length - quota_rows.length);
   const is_critical = is_current && isAccountCritical(account);
   const has_warning = account.tier_downgraded || account.needs_relogin || is_critical;

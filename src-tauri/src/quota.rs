@@ -191,13 +191,23 @@ pub const ANTIGRAVITY_CLIENT_VERSION: &str = "2.37.0";
 pub const ANTIGRAVITY_CLI_VERSION: &str = "1.5.23";
 pub const ANTIGRAVITY_CLIENT_CL: &str = "1035033525";
 
+pub fn parse_agy_version_json(body: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
+    let version = parsed.get("version")?.as_str()?.trim();
+    if version.is_empty() {
+        None
+    } else {
+        Some(version.to_string())
+    }
+}
+
 pub fn antigravity_user_agent_for(cli_version: &str, os: &str, arch: &str) -> String {
     format!(
         "antigravity/cli/{cli_version} (aidev_client; os_type={os}; arch={arch}; cl={ANTIGRAVITY_CLIENT_CL}; auth_method=consumer)"
     )
 }
 
-pub fn antigravity_user_agent(_version: &str) -> String {
+pub fn antigravity_user_agent(cli_version: &str) -> String {
     let os = match std::env::consts::OS {
         "macos" => "darwin",
         "windows" => "windows",
@@ -209,7 +219,13 @@ pub fn antigravity_user_agent(_version: &str) -> String {
         "x86" => "386",
         other => other,
     };
-    antigravity_user_agent_for(ANTIGRAVITY_CLI_VERSION, os, arch)
+    let version = cli_version.trim();
+    let effective_version = if version.is_empty() {
+        ANTIGRAVITY_CLI_VERSION
+    } else {
+        version
+    };
+    antigravity_user_agent_for(effective_version, os, arch)
 }
 
 pub fn load_code_assist_body(version: &str) -> serde_json::Value {
@@ -1085,7 +1101,7 @@ mod tests {
             user_agent,
             "antigravity/cli/1.5.23 (aidev_client; os_type=darwin; arch=arm64; cl=1035033525; auth_method=consumer)"
         );
-        assert!(antigravity_user_agent("2.37.0").starts_with("antigravity/cli/1.5.23 (aidev_client; "));
+        assert!(antigravity_user_agent(ANTIGRAVITY_CLI_VERSION).starts_with("antigravity/cli/1.5.23 (aidev_client; "));
 
         let lca_body = load_code_assist_body("2.37.0");
         assert_eq!(lca_body["metadata"]["ideName"], "antigravity");
@@ -1835,5 +1851,28 @@ mod tests {
         let (tier, project) = parse_load_code_assist(lca);
         assert_eq!(tier.as_deref(), Some("PRO"));
         assert_eq!(project.as_deref(), Some("obj-proj-1"));
+    }
+
+    #[test]
+    fn parse_agy_version_json_reads_valid_version_and_rejects_invalid() {
+        assert_eq!(
+            parse_agy_version_json(r#"{"version":"1.6.0","installedAt":"2026-12-01"}"#),
+            Some("1.6.0".to_string())
+        );
+        assert_eq!(
+            parse_agy_version_json(r#"{"version":"  1.5.24  "}"#),
+            Some("1.5.24".to_string())
+        );
+        assert_eq!(parse_agy_version_json(r#"{"version":"   "}"#), None);
+        assert_eq!(parse_agy_version_json(r#"{"other":"1.5.24"}"#), None);
+        assert_eq!(parse_agy_version_json("not json"), None);
+    }
+
+    #[test]
+    fn antigravity_user_agent_uses_cli_version_when_provided_and_falls_back_when_empty() {
+        let ua = antigravity_user_agent("1.6.9");
+        assert!(ua.starts_with("antigravity/cli/1.6.9 "));
+        let fallback_ua = antigravity_user_agent("   ");
+        assert!(fallback_ua.starts_with(&format!("antigravity/cli/{ANTIGRAVITY_CLI_VERSION} ")));
     }
 }

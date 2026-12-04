@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  bestReserveAccount,
   countTiers,
   formatResetCountdown,
   formatResetLabel,
@@ -236,5 +237,64 @@ describe("account filters", () => {
     expect(isRapidSwitch(base - 60_000, base, true)).toBe(true);
     expect(isRapidSwitch(base - 60_000, base, false)).toBe(false);
     expect(isRapidSwitch(base - SWITCH_COOLDOWN_MS - 1, base, true)).toBe(false);
+  });
+
+  it("picks the highest-quota eligible reserve account and excludes current, relogin, and depleted accounts", () => {
+    const base_account: AccountRecord = {
+      id: "cur",
+      email: "cur@example.com",
+      tier: "PRO",
+      quota: [{ model_name: "Flash", window: "5h", percent_remaining: 0, reset_at: "" }],
+      quota_refreshed_at: null,
+      created_at: "2026-10-09T00:00:00Z",
+      last_used_at: null,
+      needs_relogin: false,
+      last_error: null,
+    };
+    const relogin_high: AccountRecord = {
+      ...base_account,
+      id: "relogin",
+      email: "relogin@example.com",
+      needs_relogin: true,
+      quota: [{ model_name: "Flash", window: "5h", percent_remaining: 100, reset_at: "" }],
+    };
+    const depleted: AccountRecord = {
+      ...base_account,
+      id: "depleted",
+      email: "depleted@example.com",
+      quota: [{ model_name: "Flash", window: "5h", percent_remaining: 5, reset_at: "" }],
+    };
+    const free_tie: AccountRecord = {
+      ...base_account,
+      id: "free-tie",
+      email: "free@example.com",
+      tier: "FREE",
+      quota: [
+        { model_name: "Flash", window: "5h", percent_remaining: 80, reset_at: "" },
+        { model_name: "Pro", window: "5h", percent_remaining: 80, reset_at: "" },
+      ],
+    };
+    const pro_tie: AccountRecord = {
+      ...base_account,
+      id: "pro-tie",
+      email: "pro@example.com",
+      tier: "PRO",
+      quota: [
+        { model_name: "Flash", window: "5h", percent_remaining: 80, reset_at: "" },
+        { model_name: "Pro", window: "5h", percent_remaining: 80, reset_at: "" },
+      ],
+    };
+    const lower_pro: AccountRecord = {
+      ...base_account,
+      id: "lower-pro",
+      email: "lower@example.com",
+      tier: "PRO",
+      quota: [{ model_name: "Flash", window: "5h", percent_remaining: 40, reset_at: "" }],
+    };
+
+    expect(
+      bestReserveAccount([base_account, relogin_high, depleted, lower_pro, free_tie, pro_tie], "cur", "5h")?.id,
+    ).toBe("pro-tie");
+    expect(bestReserveAccount([base_account, relogin_high, depleted], "cur", "5h")).toBeNull();
   });
 });

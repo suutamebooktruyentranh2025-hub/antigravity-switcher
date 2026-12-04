@@ -260,3 +260,53 @@ export function formatResetLabel(
     is_countdown: false,
   };
 }
+
+export function minPercentForWindow(account: AccountRecord, window: QuotaWindow = "5h"): number | null {
+  const rows = rowsForWindow(account, window);
+  if (rows.length === 0) {
+    return null;
+  }
+  return Math.min(...rows.map((row) => row.percent_remaining));
+}
+
+function tierRank(tier: string | null): number {
+  const upper = (tier ?? "").trim().toUpperCase();
+  if (upper === "ULTRA") return 3;
+  if (upper === "PRO") return 2;
+  if (upper === "FREE") return 1;
+  return 0;
+}
+
+export function bestReserveAccount(
+  accounts: AccountRecord[],
+  current_id: string | null,
+  window: QuotaWindow = "5h",
+): AccountRecord | null {
+  const candidates = accounts
+    .filter((account) => account.id !== current_id && !account.needs_relogin)
+    .map((account) => {
+      const rows = rowsForWindow(account, window);
+      if (rows.length === 0) {
+        return null;
+      }
+      const min_pct = Math.min(...rows.map((row) => row.percent_remaining));
+      if (min_pct <= 5) {
+        return null;
+      }
+      const avg_pct = rows.reduce((sum, row) => sum + row.percent_remaining, 0) / rows.length;
+      return { account, min_pct, avg_pct, tier_rank: tierRank(account.tier) };
+    })
+    .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+
+  if (candidates.length === 0) {
+    return null;
+  }
+
+  candidates.sort((a, b) => {
+    if (b.min_pct !== a.min_pct) return b.min_pct - a.min_pct;
+    if (b.avg_pct !== a.avg_pct) return b.avg_pct - a.avg_pct;
+    return b.tier_rank - a.tier_rank;
+  });
+
+  return candidates[0].account;
+}

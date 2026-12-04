@@ -177,6 +177,11 @@ const vi_messages = {
   risk_notice_body: "Tránh xoay vòng nhiều tài khoản liên tục trên cùng một máy/IP (đặc biệt tài khoản Google chính hoặc Family Manager). Nên bật Chế độ An toàn và giãn chu kỳ tự động kiểm tra.",
   manage_google_permissions: "Quản lý quyền Google",
   shortcuts_hint: "Phím tắt: ⌘F Tìm • ⌘, Cài đặt • ⌘R Làm mới • Esc Đóng",
+  ide_stopped_status: "Đã đóng",
+  auto_check_off: "Đang tắt",
+  auto_check_paused: "Tạm dừng",
+  quick_switch_reserve: "Chuyển sang {label} ({pct}%)",
+  refresh_all_partial_failure: "Đã làm mới {ok}/{total} tài khoản ({failed} lỗi).",
 } as const;
 
 const en_messages: { [Key in keyof typeof vi_messages]: string } = {
@@ -354,6 +359,11 @@ const en_messages: { [Key in keyof typeof vi_messages]: string } = {
   risk_notice_body: "Avoid cycling many accounts back-to-back on the same machine/IP (especially your primary Google account or Family Manager). Keep Safe Mode enabled.",
   manage_google_permissions: "Manage Google Permissions",
   shortcuts_hint: "Shortcuts: ⌘F Search • ⌘, Settings • ⌘R Refresh • Esc Close",
+  ide_stopped_status: "Not running",
+  auto_check_off: "Off",
+  auto_check_paused: "Paused",
+  quick_switch_reserve: "Switch to {label} ({pct}%)",
+  refresh_all_partial_failure: "Refreshed {ok}/{total} accounts ({failed} failed).",
 };
 
 export type MessageKey = keyof typeof vi_messages;

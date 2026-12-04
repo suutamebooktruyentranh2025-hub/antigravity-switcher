@@ -1,15 +1,22 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Mutex, OnceLock};
 
 use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::commands::{switch_saved_account, AppState};
+use crate::commands::AppState;
+use crate::switcher::SwitchGuard;
 
 pub const TRAY_ID: &str = "main";
 const ACCOUNT_PREFIX: &str = "account:";
 
 static SWITCH_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static TRAY_APPLY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn tray_apply_lock() -> &'static Mutex<()> {
+    TRAY_APPLY_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 struct TrayCopy {
     show: &'static str,
@@ -60,15 +67,23 @@ pub fn install(app: &tauri::App) -> tauri::Result<()> {
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| handle_menu(app, event.id.as_ref()))
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            } = event
-            {
+            } => {
                 show_main_window(tray.app_handle());
+                crate::scheduler::trigger_refresh_if_stale(tray.app_handle());
             }
+            TrayIconEvent::Click {
+                button: MouseButton::Right,
+                button_state: MouseButtonState::Down,
+                ..
+            } => {
+                crate::scheduler::trigger_refresh_if_stale(tray.app_handle());
+            }
+            _ => {}
         });
     if let Some(icon) = app.default_window_icon() {
         tray = tray.icon(icon.clone());
@@ -116,13 +131,10 @@ fn switch_from_tray(app: AppHandle, account_id: String) {
     if already_current.as_deref() == Some(account_id.as_str()) {
         return;
     }
-    if SWITCH_IN_PROGRESS
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
+    let Some(_switch_guard) = SwitchGuard::acquire(&SWITCH_IN_PROGRESS) else {
         return;
-    }
-    if let Err(error) = switch_saved_account(&app, &account_id) {
+    };
+    if let Err(error) = crate::commands::switch_saved_account(&app, &account_id) {
         let copy = tray_copy(&ui_locale(&app));
         let detail = extract_error_message(&error);
         crate::notify::send_notification(
@@ -132,7 +144,6 @@ fn switch_from_tray(app: AppHandle, account_id: String) {
     }
     let _ = app.emit("accounts-changed", ());
     let _ = apply_menu(&app);
-    SWITCH_IN_PROGRESS.store(false, Ordering::SeqCst);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -155,9 +166,11 @@ pub fn account_warning_status(record: &crate::account_store::AccountRecord) -> O
 }
 
 fn apply_menu(app: &AppHandle) -> Result<(), String> {
-    let (account_rows, current_account_id, current_warning, current_email, current_summary) = {
+    let _apply_guard = tray_apply_lock().lock().map_err(|error| error.to_string())?;
+    let (account_rows, current_account_id, current_warning, current_email, current_summary, current_pools, locale) = {
         let state = app.state::<AppState>();
         let store = state.store.lock().map_err(|error| error.to_string())?;
+        let locale = store.read_ui_locale();
         let current_account_id = store.current_account_id().unwrap_or(None);
         let current_record = current_account_id
             .as_deref()
@@ -167,6 +180,10 @@ fn apply_menu(app: &AppHandle) -> Result<(), String> {
         let current_summary = current_record
             .as_ref()
             .and_then(|record| quota_summary_from_rows(&record.quota));
+        let current_pools = current_record
+            .as_ref()
+            .map(|record| pool_quota_snapshots(&record.quota))
+            .unwrap_or_default();
         let account_rows = store
             .list_accounts()
             .unwrap_or_default()
@@ -187,12 +204,33 @@ fn apply_menu(app: &AppHandle) -> Result<(), String> {
             current_warning,
             current_email,
             current_summary,
+            current_pools,
+            locale,
         )
     };
-    update_tray_icon_state(app, current_warning);
-    update_tray_status_summary(app, current_warning, current_email.as_deref(), current_summary);
-    let copy = tray_copy(&ui_locale(app));
+    update_tray_icon_state_with_locale(app, current_warning, &locale);
+    update_tray_status_summary(
+        app,
+        current_warning,
+        current_email.as_deref(),
+        &current_pools,
+        current_summary,
+        &locale,
+    );
+    let copy = tray_copy(&locale);
 
+    let mut pool_items = Vec::with_capacity(current_pools.len());
+    for (idx, pool) in current_pools.iter().enumerate() {
+        let label = escape_menu_text(&format_pool_quota_line(pool, &locale));
+        pool_items.push(
+            MenuItem::with_id(app, format!("pool_info:{idx}"), label, false, None::<&str>)
+                .map_err(|error| error.to_string())?,
+        );
+    }
+    let pool_separator = (!pool_items.is_empty())
+        .then(|| PredefinedMenuItem::separator(app))
+        .transpose()
+        .map_err(|error| error.to_string())?;
     let show_item = MenuItem::with_id(app, "show", copy.show, true, None::<&str>).map_err(|error| error.to_string())?;
     let refresh_item = MenuItem::with_id(
         app,
@@ -205,7 +243,6 @@ fn apply_menu(app: &AppHandle) -> Result<(), String> {
     let quit_item = MenuItem::with_id(app, "quit", copy.quit, true, None::<&str>).map_err(|error| error.to_string())?;
     let top_separator = PredefinedMenuItem::separator(app).map_err(|error| error.to_string())?;
     let bottom_separator = PredefinedMenuItem::separator(app).map_err(|error| error.to_string())?;
-    let empty_item = MenuItem::with_id(app, "empty", copy.empty, false, None::<&str>).map_err(|error| error.to_string())?;
     let mut account_items = Vec::new();
     for (account_id, email, label, quota, needs_relogin) in &account_rows {
         let is_current = current_account_id.as_deref() == Some(account_id.as_str());
@@ -225,10 +262,24 @@ fn apply_menu(app: &AppHandle) -> Result<(), String> {
             None::<&str>,
         ).map_err(|error| error.to_string())?);
     }
+    let empty_item = account_items
+        .is_empty()
+        .then(|| MenuItem::with_id(app, "empty", copy.empty, false, None::<&str>))
+        .transpose()
+        .map_err(|error| error.to_string())?;
 
-    let mut menu_refs: Vec<&dyn IsMenuItem<_>> = vec![&show_item, &refresh_item, &top_separator];
-    if account_items.is_empty() {
-        menu_refs.push(&empty_item);
+    let mut menu_refs: Vec<&dyn IsMenuItem<_>> = Vec::new();
+    for pool_item in &pool_items {
+        menu_refs.push(pool_item);
+    }
+    if let Some(sep) = &pool_separator {
+        menu_refs.push(sep);
+    }
+    menu_refs.push(&show_item);
+    menu_refs.push(&refresh_item);
+    menu_refs.push(&top_separator);
+    if let Some(empty) = &empty_item {
+        menu_refs.push(empty);
     }
     for account_item in &account_items {
         menu_refs.push(account_item);
@@ -240,6 +291,102 @@ fn apply_menu(app: &AppHandle) -> Result<(), String> {
         tray.set_menu(Some(menu)).map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolQuotaSnapshot {
+    pub pool_name: String,
+    pub pct_5h: Option<i32>,
+    pub pct_weekly: Option<i32>,
+}
+
+fn infer_pool_name(row: &crate::quota::QuotaRow) -> String {
+    if let Some(group) = row.pool_group.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+        return group.to_string();
+    }
+    let lower = row.model_name.to_lowercase();
+    if lower.contains("claude") || lower.contains("gpt") {
+        "Claude & GPT".to_string()
+    } else if lower.contains("gemini") || lower.contains("orchestrator") {
+        "Gemini".to_string()
+    } else {
+        "Other".to_string()
+    }
+}
+
+pub fn pool_quota_snapshots(quota: &[crate::quota::QuotaRow]) -> Vec<PoolQuotaSnapshot> {
+    let mut pools: Vec<PoolQuotaSnapshot> = Vec::new();
+    for row in quota {
+        if row.disabled || (row.window != "5h" && row.window != "weekly") {
+            continue;
+        }
+        let pool_name = infer_pool_name(row);
+        let pct = row.percent_remaining.clamp(0, 100);
+        let idx = match pools.iter().position(|item| item.pool_name == pool_name) {
+            Some(idx) => idx,
+            None => {
+                pools.push(PoolQuotaSnapshot {
+                    pool_name,
+                    pct_5h: None,
+                    pct_weekly: None,
+                });
+                pools.len() - 1
+            }
+        };
+        let slot = if row.window == "5h" {
+            &mut pools[idx].pct_5h
+        } else {
+            &mut pools[idx].pct_weekly
+        };
+        *slot = Some(slot.map_or(pct, |existing| existing.min(pct)));
+    }
+    let mut result: Vec<PoolQuotaSnapshot> = pools
+        .into_iter()
+        .filter(|pool| pool.pct_5h.is_some() || pool.pct_weekly.is_some())
+        .collect();
+    result.sort_by_key(|pool| match pool.pool_name.as_str() {
+        "Gemini" => 0u8,
+        "Claude & GPT" => 1u8,
+        _ => 2u8,
+    });
+    result
+}
+
+pub fn format_pool_quota_line(snapshot: &PoolQuotaSnapshot, locale: &str) -> String {
+    let week_label = if locale == "en" { "Week" } else { "Tuần" };
+    match (snapshot.pct_5h, snapshot.pct_weekly) {
+        (Some(p5), Some(pw)) => format!("{}: 5H {p5}% · {week_label} {pw}%", snapshot.pool_name),
+        (Some(p5), None) => format!("{}: 5H {p5}%", snapshot.pool_name),
+        (None, Some(pw)) => format!("{}: {week_label} {pw}%", snapshot.pool_name),
+        (None, None) => snapshot.pool_name.clone(),
+    }
+}
+
+pub fn escape_menu_text(text: &str) -> String {
+    text.replace('&', "&&")
+}
+
+pub fn format_tray_tooltip(
+    current_email: Option<&str>,
+    pools: &[PoolQuotaSnapshot],
+    fallback_summary: Option<(&'static str, i32)>,
+    locale: &str,
+) -> String {
+    if let Some(email) = current_email {
+        if !pools.is_empty() {
+            let mut lines = Vec::with_capacity(1 + pools.len());
+            lines.push(format!("Antigravity Switcher — {email}"));
+            for pool in pools {
+                lines.push(format_pool_quota_line(pool, locale));
+            }
+            return lines.join("\n");
+        }
+    }
+    match (current_email, fallback_summary) {
+        (Some(email), Some((window, pct))) => format!("Antigravity Switcher — {email} ({window}: {pct}%)"),
+        (Some(email), None) => format!("Antigravity Switcher — {email}"),
+        _ => "Antigravity Switcher".to_string(),
+    }
 }
 
 pub fn quota_summary_from_rows(quota: &[crate::quota::QuotaRow]) -> Option<(&'static str, i32)> {
@@ -266,11 +413,11 @@ pub fn tray_account_label(
     needs_relogin: bool,
     relogin_suffix: &str,
 ) -> String {
-    let safe_email = email.replace('&', "&&");
+    let safe_email = escape_menu_text(email);
     let clean_label = label
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(|value| value.replace('&', "&&"));
+        .map(escape_menu_text);
     let prefix = match clean_label {
         Some(tag) => format!("[{tag}] {safe_email}"),
         None => safe_email,
@@ -302,7 +449,9 @@ fn update_tray_status_summary(
     app: &AppHandle,
     warning: Option<WarningReason>,
     current_email: Option<&str>,
+    pools: &[PoolQuotaSnapshot],
     summary: Option<(&'static str, i32)>,
+    locale: &str,
 ) {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
@@ -313,16 +462,12 @@ fn update_tray_status_summary(
         let _ = tray.set_title(Some(title_text));
     }
     if warning.is_none() {
-        let tooltip = match (current_email, summary) {
-            (Some(email), Some((window, pct))) => format!("Antigravity Switcher — {email} ({window}: {pct}%)"),
-            (Some(email), None) => format!("Antigravity Switcher — {email}"),
-            _ => "Antigravity Switcher".to_string(),
-        };
+        let tooltip = format_tray_tooltip(current_email, pools, summary, locale);
         let _ = tray.set_tooltip(Some(tooltip));
     }
 }
 
-pub fn update_tray_icon_state(app: &AppHandle, warning: Option<WarningReason>) {
+fn update_tray_icon_state_with_locale(app: &AppHandle, warning: Option<WarningReason>, locale: &str) {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let is_warning = warning.is_some();
         let icon_bytes: &[u8] = if is_warning {
@@ -333,7 +478,6 @@ pub fn update_tray_icon_state(app: &AppHandle, warning: Option<WarningReason>) {
         if let Ok(img) = tauri::image::Image::from_bytes(icon_bytes) {
             let _ = tray.set_icon(Some(img));
         }
-        let locale = ui_locale(app);
         let tooltip = match warning {
             Some(WarningReason::NeedsRelogin) => {
                 if locale == "en" {
@@ -364,7 +508,11 @@ pub fn update_tray_icon_state(app: &AppHandle, warning: Option<WarningReason>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_error_message, quota_summary_from_rows, tray_account_label, tray_copy};
+    use super::{
+        escape_menu_text, extract_error_message, format_pool_quota_line, format_tray_tooltip,
+        pool_quota_snapshots, quota_summary_from_rows, tray_account_label, tray_copy,
+        PoolQuotaSnapshot,
+    };
     use crate::quota::QuotaRow;
 
     fn sample_row(window: &str, pct: i32, disabled: bool) -> QuotaRow {
@@ -417,6 +565,106 @@ mod tests {
             "IDE vẫn đang chạy."
         );
         assert_eq!(extract_error_message("  Plain error  "), "Plain error");
+    }
+
+    #[test]
+    fn pool_quota_snapshots_groups_both_pools_and_windows_ignoring_locked() {
+        let rows = vec![
+            QuotaRow {
+                model_name: "Claude Opus 5.5".into(),
+                window: "5h".into(),
+                percent_remaining: 100,
+                reset_at: String::new(),
+                pool_group: Some("Claude & GPT".into()),
+                is_primary: true,
+                disabled: false,
+            },
+            QuotaRow {
+                model_name: "Claude Sonnet 5.5".into(),
+                window: "weekly".into(),
+                percent_remaining: 75,
+                reset_at: String::new(),
+                pool_group: Some("Claude & GPT".into()),
+                is_primary: true,
+                disabled: false,
+            },
+            QuotaRow {
+                model_name: "Gemini 4 Neon".into(),
+                window: "5h".into(),
+                percent_remaining: 59,
+                reset_at: String::new(),
+                pool_group: Some("Gemini".into()),
+                is_primary: true,
+                disabled: false,
+            },
+            QuotaRow {
+                model_name: "Gemini 4 Carbon".into(),
+                window: "weekly".into(),
+                percent_remaining: 88,
+                reset_at: String::new(),
+                pool_group: Some("Gemini".into()),
+                is_primary: true,
+                disabled: false,
+            },
+            QuotaRow {
+                model_name: "Locked Model".into(),
+                window: "locked".into(),
+                percent_remaining: 0,
+                reset_at: String::new(),
+                pool_group: Some("Paid Pro".into()),
+                is_primary: false,
+                disabled: true,
+            },
+        ];
+
+        let pools = pool_quota_snapshots(&rows);
+        assert_eq!(
+            pools,
+            vec![
+                PoolQuotaSnapshot {
+                    pool_name: "Gemini".into(),
+                    pct_5h: Some(59),
+                    pct_weekly: Some(88),
+                },
+                PoolQuotaSnapshot {
+                    pool_name: "Claude & GPT".into(),
+                    pct_5h: Some(100),
+                    pct_weekly: Some(75),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn tray_tooltip_and_menu_line_format_both_pools_and_escape_ampersands() {
+        let gemini = PoolQuotaSnapshot {
+            pool_name: "Gemini".into(),
+            pct_5h: Some(59),
+            pct_weekly: Some(88),
+        };
+        let claude = PoolQuotaSnapshot {
+            pool_name: "Claude & GPT".into(),
+            pct_5h: Some(100),
+            pct_weekly: Some(100),
+        };
+
+        assert_eq!(format_pool_quota_line(&gemini, "vi"), "Gemini: 5H 59% · Tuần 88%");
+        assert_eq!(format_pool_quota_line(&claude, "en"), "Claude & GPT: 5H 100% · Week 100%");
+        assert_eq!(
+            escape_menu_text(&format_pool_quota_line(&claude, "vi")),
+            "Claude && GPT: 5H 100% · Tuần 100%"
+        );
+
+        let tooltip = format_tray_tooltip(
+            Some("ada@example.com"),
+            &[gemini, claude],
+            Some(("5H", 59)),
+            "vi",
+        );
+        assert_eq!(
+            tooltip,
+            "Antigravity Switcher — ada@example.com\nGemini: 5H 59% · Tuần 88%\nClaude & GPT: 5H 100% · Tuần 100%"
+        );
     }
 }
 

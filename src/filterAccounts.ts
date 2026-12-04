@@ -218,9 +218,18 @@ export function isAccountCritical(account: AccountRecord): boolean {
   return rows_5h.every((q) => q.percent_remaining <= 5);
 }
 
+export function isReadyResetAt(reset_at: string): boolean {
+  const trimmed = reset_at.trim();
+  if (!trimmed) {
+    return true;
+  }
+  const reset_ms = Date.parse(trimmed);
+  return !Number.isNaN(reset_ms) && reset_ms <= 0;
+}
+
 export function formatResetCountdown(reset_at: string, now_ms: number): string {
   const reset_ms = Date.parse(reset_at);
-  if (Number.isNaN(reset_ms)) {
+  if (Number.isNaN(reset_ms) || reset_ms <= 0) {
     return "";
   }
   const total_minutes = Math.floor(Math.max(0, reset_ms - now_ms) / 60000);
@@ -234,4 +243,20 @@ export function formatResetCountdown(reset_at: string, now_ms: number): string {
     return `${hour_count}h ${minute_count}m`;
   }
   return `${minute_count}m`;
+}
+
+export function formatResetLabel(
+  reset_at: string,
+  now_ms: number,
+  ready_label: string,
+  fallback = "N/A",
+): { text: string; is_countdown: boolean } {
+  const countdown = formatResetCountdown(reset_at, now_ms);
+  if (countdown) {
+    return { text: countdown, is_countdown: true };
+  }
+  return {
+    text: isReadyResetAt(reset_at) ? ready_label : fallback,
+    is_countdown: false,
+  };
 }

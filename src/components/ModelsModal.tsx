@@ -1,5 +1,5 @@
 import {
-  formatResetCountdown,
+  formatResetLabel,
   groupQuotaByPool,
   lockedModelsForAccount,
   quotaTone,
@@ -73,8 +73,10 @@ export function ModelsModal({
             <>
               {pools.map((pool) => {
                 const tone = quotaTone(pool.percent_remaining);
-                const countdown =
-                  formatResetCountdown(pool.reset_at, now_ms) || (pool.reset_at ? "N/A" : t("quota_ready"));
+                const reset_status = formatResetLabel(pool.reset_at, now_ms, t("quota_ready"));
+                const reset_line = reset_status.is_countdown
+                  ? t("resets_in", { time: reset_status.text })
+                  : reset_status.text;
                 return (
                   <section key={pool.pool_name} className={`models-pool-card ${tone}`}>
                     <div className="models-pool-header">
@@ -90,7 +92,7 @@ export function ModelsModal({
                         style={{ width: `${Math.max(0, Math.min(100, pool.percent_remaining))}%` }}
                       />
                     </div>
-                    <div className="models-pool-reset">{t("resets_in", { time: countdown })}</div>
+                    <div className="models-pool-reset">{reset_line}</div>
                     <ul className="models-pool-list">
                       {pool.rows.map((row) => (
                         <li key={`${pool.pool_name}-${row.model_name}`} className="models-pool-item">

@@ -88,6 +88,7 @@ struct QuotaSummaryGroup {
 struct QuotaSummaryBucket {
     #[serde(rename = "bucketId")]
     bucket_id: Option<String>,
+    #[serde(alias = "refreshWindowLabel")]
     window: Option<String>,
     description: Option<String>,
     #[serde(rename = "remainingFraction")]
@@ -111,7 +112,7 @@ struct LoadCodeAssistResponse {
     #[serde(rename = "paidTier")]
     paid_tier: Option<TierPayload>,
     #[serde(rename = "cloudaicompanionProject")]
-    project_id: Option<String>,
+    project_id: Option<serde_json::Value>,
 }
 
 fn raw_tier_label(tier: &TierPayload) -> Option<String> {
@@ -119,6 +120,16 @@ fn raw_tier_label(tier: &TierPayload) -> Option<String> {
         .clone()
         .filter(|value| !value.trim().is_empty())
         .or_else(|| tier.name.clone().filter(|value| !value.trim().is_empty()))
+}
+
+fn extract_project_id(value: Option<&serde_json::Value>) -> Option<String> {
+    let raw = match value? {
+        serde_json::Value::String(text) => Some(text.as_str()),
+        serde_json::Value::Object(map) => map.get("id").and_then(|v| v.as_str()),
+        _ => None,
+    }?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 pub fn parse_load_code_assist(body_text: &str) -> (Option<String>, Option<String>) {
@@ -131,10 +142,7 @@ pub fn parse_load_code_assist(body_text: &str) -> (Option<String>, Option<String
         .and_then(raw_tier_label)
         .or_else(|| payload.current_tier.as_ref().and_then(raw_tier_label));
     let tier = raw_tier.as_deref().and_then(normalize_tier);
-    let project_id = payload
-        .project_id
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+    let project_id = extract_project_id(payload.project_id.as_ref());
     (tier, project_id)
 }
 
@@ -179,22 +187,55 @@ fn normalize_window(window_text: &str, bucket_id: &str, description: &str) -> Op
     None
 }
 
-pub fn antigravity_user_agent(version: &str) -> String {
-    format!("vscode/1.X.X (Antigravity/{version})")
+pub const ANTIGRAVITY_CLIENT_VERSION: &str = "2.37.0";
+pub const ANTIGRAVITY_CLI_VERSION: &str = "1.5.23";
+pub const ANTIGRAVITY_CLIENT_CL: &str = "1035033525";
+
+pub fn antigravity_user_agent_for(cli_version: &str, os: &str, arch: &str) -> String {
+    format!(
+        "antigravity/cli/{cli_version} (aidev_client; os_type={os}; arch={arch}; cl={ANTIGRAVITY_CLIENT_CL}; auth_method=consumer)"
+    )
 }
 
-pub fn load_code_assist_body() -> serde_json::Value {
-    serde_json::json!({ "metadata": { "ideType": "ANTIGRAVITY" } })
+pub fn antigravity_user_agent(_version: &str) -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "windows",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        "x86" => "386",
+        other => other,
+    };
+    antigravity_user_agent_for(ANTIGRAVITY_CLI_VERSION, os, arch)
 }
 
-pub fn fetch_available_models_body(project_id: Option<&str>) -> serde_json::Value {
+pub fn load_code_assist_body(version: &str) -> serde_json::Value {
+    serde_json::json!({
+        "metadata": {
+            "ideName": "antigravity",
+            "ideType": "ANTIGRAVITY",
+            "ideVersion": version
+        }
+    })
+}
+
+fn project_request_body(project_id: Option<&str>) -> serde_json::Value {
     match project_id.map(str::trim).filter(|value| !value.is_empty()) {
         Some(project) => serde_json::json!({ "project": project }),
         None => serde_json::json!({}),
     }
 }
 
-pub const ANTIGRAVITY_CLIENT_VERSION: &str = "2.36.0";
+pub fn fetch_available_models_body(project_id: Option<&str>) -> serde_json::Value {
+    project_request_body(project_id)
+}
+
+pub fn retrieve_user_quota_summary_body(project_id: Option<&str>) -> serde_json::Value {
+    project_request_body(project_id)
+}
 
 pub const QUOTA_SUMMARY_HOSTS: [&str; 3] = [
     "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
@@ -308,10 +349,17 @@ impl PoolKind {
         let key = display_name.to_lowercase();
         if key.contains("claude") || key.contains("gpt") {
             Self::ThirdParty
-        } else if key.contains("gemini") {
+        } else if key.contains("gemini") || key.contains("orchestrator") {
             Self::Gemini
         } else {
             Self::Other
+        }
+    }
+
+    fn classify(model_id: &str, display_name: &str) -> Self {
+        match Self::from_model_id(model_id) {
+            Self::Other => Self::from_display_name(display_name),
+            kind => kind,
         }
     }
 
@@ -339,7 +387,7 @@ pub fn quota_rows_from_sources(
     let groups = parse_summary_groups(summary_body)?;
     if let Some(models_body) = models_body {
         if let Ok(catalog) = serde_json::from_str::<CatalogResponse>(models_body) {
-            let discovered = discover_catalog_models(&catalog);
+            let discovered = discover_catalog_models(&catalog, &groups);
             if !discovered.is_empty() {
                 let mut rows = build_rows_for_models(&discovered, &groups, Some(&catalog));
                 if !rows.is_empty() {
@@ -361,6 +409,18 @@ pub fn quota_rows_from_sources(
     Ok(group_quota_rows(&groups))
 }
 
+fn normalize_reset_time(raw: Option<&str>) -> String {
+    let Some(trimmed) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return String::new();
+    };
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        if parsed.timestamp() <= 0 {
+            return String::new();
+        }
+    }
+    trimmed.to_string()
+}
+
 fn catalog_quota_row(
     model: &DiscoveredModel,
     catalog: &CatalogResponse,
@@ -371,13 +431,7 @@ fn catalog_quota_row(
         .variant_ids
         .iter()
         .find_map(|id| catalog.models.get(id).and_then(|m| m.quota_info.as_ref()))?;
-    let reset_at = qi
-        .reset_time
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or("")
-        .to_string();
+    let reset_at = normalize_reset_time(qi.reset_time.as_deref());
     if reset_at.is_empty() && qi.remaining_fraction.is_none() {
         return None;
     }
@@ -399,7 +453,7 @@ fn catalog_quota_row(
 pub fn quota_rows_from_catalog_only(models_body: &str) -> Result<Vec<QuotaRow>, String> {
     let catalog: CatalogResponse =
         serde_json::from_str(models_body).map_err(|error| error.to_string())?;
-    let discovered = discover_catalog_models(&catalog);
+    let discovered = discover_catalog_models(&catalog, &[]);
     let primary_names = choose_primary_models(&discovered);
     let now = chrono::Utc::now();
     let mut rows = Vec::new();
@@ -451,13 +505,8 @@ fn parse_summary_groups(body_text: &str) -> Result<Vec<SummaryGroup>, String> {
             ) else {
                 continue;
             };
-            let reset_at = bucket
-                .reset_time
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .to_string();
-            // Skip completely empty buckets; allow missing resetTime (when 100%) or missing remainingFraction (proto3 0.0).
+            let reset_at = normalize_reset_time(bucket.reset_time.as_deref());
+            // Skip completely empty buckets; allow missing/epoch-0 resetTime (when 100%) or missing remainingFraction (proto3 0.0).
             if bucket.remaining_fraction.is_none() && reset_at.is_empty() {
                 continue;
             }
@@ -535,12 +584,46 @@ fn build_variant_to_group_map(catalog: &CatalogResponse) -> HashMap<String, (Str
 }
 
 fn strip_thinking_suffix(display_name: &str) -> Option<&str> {
-    for suffix in [" (High)", " (Medium)", " (Low)", " (XHigh)", " (Max)", " (Minimal)"] {
+    for suffix in [
+        " (High)",
+        " (Medium)",
+        " (Low)",
+        " (XHigh)",
+        " (Extra High)",
+        " (Max)",
+        " (Minimal)",
+    ] {
         if let Some(base) = display_name.strip_suffix(suffix) {
             return Some(base.trim());
         }
     }
     None
+}
+
+fn collapse_orchestrator_display_name(display_name: &str) -> Option<&'static str> {
+    let trimmed = display_name.trim();
+    if trimmed.starts_with("Orchestrator (") && trimmed.ends_with(')') {
+        Some("Orchestrator")
+    } else {
+        None
+    }
+}
+
+fn resolve_catalog_id_and_name<'a>(
+    model_id: &'a str,
+    catalog: &'a CatalogResponse,
+    variant_map: &'a HashMap<String, (String, String)>,
+) -> Option<(&'a str, &'a str)> {
+    if let Some((group_key, group_name)) = variant_map.get(model_id) {
+        return Some((group_key.as_str(), group_name.as_str()));
+    }
+    let raw_name = catalog
+        .models
+        .get(model_id)
+        .and_then(|m| m.display_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some((model_id, raw_name))
 }
 
 fn model_sort_key(model_id: &str, model: &CatalogModel) -> (u8, std::cmp::Reverse<(u32, u32)>, u8, String) {
@@ -593,7 +676,10 @@ fn sorted_enabled_catalog_ids(catalog: &CatalogResponse) -> Vec<String> {
     candidates.into_iter().map(|(id, _)| id.clone()).collect()
 }
 
-fn discover_catalog_models(catalog: &CatalogResponse) -> Vec<DiscoveredModel> {
+fn discover_catalog_models(
+    catalog: &CatalogResponse,
+    summary_groups: &[SummaryGroup],
+) -> Vec<DiscoveredModel> {
     let variant_map = build_variant_to_group_map(catalog);
     let mut ordered_ids: Vec<String> = Vec::new();
     let mut seen_raw_ids = HashSet::new();
@@ -625,33 +711,56 @@ fn discover_catalog_models(catalog: &CatalogResponse) -> Vec<DiscoveredModel> {
         }
     }
 
-    let fallback_ids = sorted_enabled_catalog_ids(catalog);
-    if ordered_ids.is_empty() {
-        for model_id in fallback_ids {
-            if seen_raw_ids.insert(model_id.clone()) {
-                ordered_ids.push(model_id);
-            }
+    let mut represented_pools: HashSet<PoolKind> = ordered_ids
+        .iter()
+        .filter_map(|id| {
+            resolve_catalog_id_and_name(id, catalog, &variant_map)
+                .map(|(canonical, name)| PoolKind::classify(canonical, name))
+        })
+        .filter(|pool| *pool != PoolKind::Other)
+        .collect();
+
+    let locked_names: HashSet<String> = discover_locked_model_rows(catalog)
+        .into_iter()
+        .map(|row| row.model_name.to_lowercase())
+        .collect();
+
+    let mut described_additions: Vec<DiscoveredModel> = Vec::new();
+    let mut pools_filled_by_descriptions = HashSet::new();
+    for model in discover_models_from_descriptions(summary_groups) {
+        if model.pool_kind != PoolKind::Other
+            && !represented_pools.contains(&model.pool_kind)
+            && !locked_names.contains(&model.display_name.to_lowercase())
+        {
+            pools_filled_by_descriptions.insert(model.pool_kind);
+            described_additions.push(model);
         }
-    } else {
-        // Ensure every enabled pool family present in `models` is represented even if `agentModelSorts` only lists one family.
-        let represented_pools: HashSet<PoolKind> = ordered_ids
-            .iter()
-            .map(|id| PoolKind::from_model_id(id))
-            .collect();
-        for model_id in fallback_ids {
-            let pool = PoolKind::from_model_id(&model_id);
-            if !represented_pools.contains(&pool) && seen_raw_ids.insert(model_id.clone()) {
-                ordered_ids.push(model_id);
-            }
+    }
+    represented_pools.extend(pools_filled_by_descriptions);
+
+    let has_sort_entries = !ordered_ids.is_empty();
+    let fallback_ids = sorted_enabled_catalog_ids(catalog);
+    for model_id in fallback_ids {
+        let pool = resolve_catalog_id_and_name(&model_id, catalog, &variant_map)
+            .map(|(canonical, name)| PoolKind::classify(canonical, name))
+            .unwrap_or(PoolKind::Other);
+        let allow_other = !has_sort_entries && represented_pools.is_empty();
+        let should_add = (pool != PoolKind::Other || allow_other) && !represented_pools.contains(&pool);
+        if should_add && seen_raw_ids.insert(model_id.clone()) {
+            ordered_ids.push(model_id);
         }
     }
 
-    // Count occurrences of stripped base display names so multiple thinking levels collapse cleanly.
+    // Count occurrences of stripped base display names & Orchestrator variants so variants collapse cleanly.
     let mut base_name_counts: HashMap<String, usize> = HashMap::new();
+    let mut orchestrator_count = 0usize;
     for id in &ordered_ids {
         if !variant_map.contains_key(id) {
             if let Some(name) = catalog.models.get(id).and_then(|m| m.display_name.as_deref()) {
-                if let Some(base) = strip_thinking_suffix(name.trim()) {
+                let trimmed = name.trim();
+                if collapse_orchestrator_display_name(trimmed).is_some() {
+                    orchestrator_count += 1;
+                } else if let Some(base) = strip_thinking_suffix(trimmed) {
                     *base_name_counts.entry(base.to_lowercase()).or_insert(0) += 1;
                 }
             }
@@ -674,12 +783,15 @@ fn discover_catalog_models(catalog: &CatalogResponse) -> Vec<DiscoveredModel> {
             else {
                 continue;
             };
-            if let Some(base) = strip_thinking_suffix(raw_name) {
-                if base_name_counts.get(&base.to_lowercase()).copied().unwrap_or(0) > 1 {
-                    (base.to_lowercase(), base.to_string())
-                } else {
-                    (model_id.clone(), raw_name.to_string())
-                }
+            if let Some(orch_name) = (orchestrator_count > 1)
+                .then(|| collapse_orchestrator_display_name(raw_name))
+                .flatten()
+            {
+                ("orchestrator".to_string(), orch_name.to_string())
+            } else if let Some(base) = strip_thinking_suffix(raw_name)
+                .filter(|b| base_name_counts.get(&b.to_lowercase()).copied().unwrap_or(0) > 1)
+            {
+                (base.to_lowercase().replace(' ', "-"), base.to_string())
             } else {
                 (model_id.clone(), raw_name.to_string())
             }
@@ -690,13 +802,21 @@ fn discover_catalog_models(catalog: &CatalogResponse) -> Vec<DiscoveredModel> {
             discovered[idx].variant_ids.push(model_id);
         } else {
             seen_keys.insert(dedupe_key, discovered.len());
-            let pool_kind = PoolKind::from_model_id(&canonical_id);
+            let pool_kind = PoolKind::classify(&canonical_id, &display_name);
             discovered.push(DiscoveredModel {
                 canonical_id,
                 display_name,
                 pool_kind,
                 variant_ids: vec![model_id],
             });
+        }
+    }
+
+    for model in described_additions {
+        let dedupe_key = model.display_name.to_lowercase();
+        if !seen_keys.contains_key(&dedupe_key) {
+            seen_keys.insert(dedupe_key, discovered.len());
+            discovered.push(model);
         }
     }
 
@@ -750,11 +870,21 @@ fn discover_models_from_descriptions(groups: &[SummaryGroup]) -> Vec<DiscoveredM
             continue;
         }
         let group_pool = PoolKind::from_display_name(&group.display_name);
-        for item in rest.split(',') {
-            let name = item.trim();
-            if name.is_empty() {
-                continue;
-            }
+        let items: Vec<&str> = rest
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .collect();
+        let orchestrator_count = items
+            .iter()
+            .filter(|item| collapse_orchestrator_display_name(item).is_some())
+            .count();
+        for item in items {
+            let name = if orchestrator_count > 1 {
+                collapse_orchestrator_display_name(item).unwrap_or(item)
+            } else {
+                item
+            };
             if seen.insert(name.to_lowercase()) {
                 let canonical_id = name.to_lowercase().replace(' ', "-");
                 let pool_kind = match PoolKind::from_display_name(name) {
@@ -794,10 +924,15 @@ fn find_matching_buckets<'a>(
         }
     }
 
-    // 2. Otherwise match by shared pool group.
+    // 2. Otherwise match by shared pool group, preferring explicit non-empty family matches before generic fallback groups.
     if let Some(group) = groups
         .iter()
-        .find(|group| group_matches_model(&model.canonical_id, &group.display_name))
+        .find(|group| group_match_priority(model, group) == 2)
+        .or_else(|| {
+            groups
+                .iter()
+                .find(|group| group_match_priority(model, group) == 1)
+        })
     {
         return group.buckets.iter().collect();
     }
@@ -873,20 +1008,33 @@ fn build_rows_for_models(
     quota_rows
 }
 
-fn group_matches_model(model_id: &str, group_name: &str) -> bool {
-    let model_key = model_id.to_lowercase();
-    let group_key = group_name.to_lowercase();
-    let is_claude_or_gpt =
-        model_key.starts_with("claude") || model_key.starts_with("gpt") || model_key.starts_with("openai");
-    let is_gemini = model_key.starts_with("gemini");
-    if is_claude_or_gpt {
-        return group_key.contains("claude") || group_key.contains("gpt") || group_key.contains("3p");
+fn group_match_priority(model: &DiscoveredModel, group: &SummaryGroup) -> u8 {
+    if group.buckets.is_empty() {
+        return 0;
     }
-    if is_gemini {
-        return group_key.contains("gemini")
-            || (!group_key.contains("claude") && !group_key.contains("gpt") && !group_key.contains("3p"));
+    let group_key = group.display_name.to_lowercase();
+    match model.pool_kind {
+        PoolKind::ThirdParty => {
+            if group_key.contains("claude") || group_key.contains("gpt") || group_key.contains("3p") {
+                2
+            } else {
+                0
+            }
+        }
+        PoolKind::Gemini => {
+            if group_key.contains("gemini") {
+                2
+            } else if !group_key.contains("claude")
+                && !group_key.contains("gpt")
+                && !group_key.contains("3p")
+            {
+                1
+            } else {
+                0
+            }
+        }
+        PoolKind::Other => 0,
     }
-    false
 }
 
 fn group_quota_rows(groups: &[SummaryGroup]) -> Vec<QuotaRow> {
@@ -932,12 +1080,25 @@ mod tests {
 
     #[test]
     fn cloud_code_requests_identify_as_antigravity() {
-        let user_agent = antigravity_user_agent("2.21.1");
-        assert_eq!(user_agent, "vscode/1.X.X (Antigravity/2.21.1)");
-        assert!(user_agent.contains("Antigravity"));
+        let user_agent = antigravity_user_agent_for(ANTIGRAVITY_CLI_VERSION, "darwin", "arm64");
         assert_eq!(
-            load_code_assist_body()["metadata"]["ideType"],
-            "ANTIGRAVITY"
+            user_agent,
+            "antigravity/cli/1.5.23 (aidev_client; os_type=darwin; arch=arm64; cl=1035033525; auth_method=consumer)"
+        );
+        assert!(antigravity_user_agent("2.37.0").starts_with("antigravity/cli/1.5.23 (aidev_client; "));
+
+        let lca_body = load_code_assist_body("2.37.0");
+        assert_eq!(lca_body["metadata"]["ideName"], "antigravity");
+        assert_eq!(lca_body["metadata"]["ideType"], "ANTIGRAVITY");
+        assert_eq!(lca_body["metadata"]["ideVersion"], "2.37.0");
+
+        assert_eq!(
+            retrieve_user_quota_summary_body(Some("proj-1")),
+            serde_json::json!({"project": "proj-1"})
+        );
+        assert_eq!(
+            retrieve_user_quota_summary_body(None),
+            serde_json::json!({})
         );
     }
 
@@ -1429,5 +1590,250 @@ mod tests {
         assert!(!is_tier_downgrade(Some("FREE"), Some("FREE")));
         assert!(!is_tier_downgrade(None, Some("FREE")));
         assert!(!is_tier_downgrade(Some("PRO"), Some("PRO")));
+    }
+
+    #[test]
+    fn gemini_4_ide_catalog_and_both_windows_match_antigravity_ide() {
+        let summary = r#"{
+          "groups": [
+            {
+              "displayName": "Gemini Models",
+              "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon)",
+              "buckets": [
+                {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.854, "resetTime": "2026-12-11T02:04:12Z"},
+                {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.483, "resetTime": "2026-12-04T07:04:12Z"}
+              ]
+            },
+            {
+              "displayName": "Claude and GPT models",
+              "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+              "buckets": [
+                {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1.0, "resetTime": "1970-01-01T00:00:00Z"},
+                {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0, "resetTime": "1970-01-01T00:00:00Z"}
+              ]
+            }
+          ]
+        }"#;
+        let models = r#"{
+          "defaultAgentModelId": "gemini-4-neon-high",
+          "agentModelSorts": [{
+            "displayName": "Recommended",
+            "groups": [{
+              "modelIds": [
+                "gemini-4-neon-high",
+                "gemini-4-neon-xhigh",
+                "gemini-4-neon-medium",
+                "gemini-4-neon-low",
+                "gemini-4-carbon-medium",
+                "gemini-4-carbon-high",
+                "gemini-4-carbon-low",
+                "gemini-4-hydrogen-high",
+                "gemini-4-hydrogen-xhigh",
+                "gemini-4-hydrogen-medium",
+                "gemini-4-hydrogen-low",
+                "gemini-pro-orchestrator-neon",
+                "gemini-pro-orchestrator",
+                "gemini-pro-orchestrator-argon",
+                "claude-opus-5-5-low",
+                "claude-opus-5-5-medium",
+                "claude-opus-5-5-high",
+                "claude-sonnet-5-5-low",
+                "claude-sonnet-5-5-medium",
+                "claude-sonnet-5-5-high"
+              ]
+            }]
+          }],
+          "models": {
+            "gemini-4-neon-high": {"displayName": "Gemini 4 Neon (High)"},
+            "gemini-4-neon-xhigh": {"displayName": "Gemini 4 Neon (XHigh)"},
+            "gemini-4-neon-medium": {"displayName": "Gemini 4 Neon (Medium)"},
+            "gemini-4-neon-low": {"displayName": "Gemini 4 Neon (Low)"},
+            "gemini-4-carbon-medium": {"displayName": "Gemini 4 Carbon (Medium)"},
+            "gemini-4-carbon-high": {"displayName": "Gemini 4 Carbon (High)"},
+            "gemini-4-carbon-low": {"displayName": "Gemini 4 Carbon (Low)"},
+            "gemini-4-hydrogen-high": {"displayName": "Gemini 4 Hydrogen (High)"},
+            "gemini-4-hydrogen-xhigh": {"displayName": "Gemini 4 Hydrogen (XHigh)"},
+            "gemini-4-hydrogen-medium": {"displayName": "Gemini 4 Hydrogen (Medium)"},
+            "gemini-4-hydrogen-low": {"displayName": "Gemini 4 Hydrogen (Low)"},
+            "gemini-pro-orchestrator-neon": {"displayName": "Orchestrator (Neon)"},
+            "gemini-pro-orchestrator": {"displayName": "Orchestrator (Carbon)"},
+            "gemini-pro-orchestrator-argon": {"displayName": "Orchestrator (Argon)"},
+            "claude-opus-5-5-low": {"displayName": "Claude Opus 5.5 (Low)"},
+            "claude-opus-5-5-medium": {"displayName": "Claude Opus 5.5 (Medium)"},
+            "claude-opus-5-5-high": {"displayName": "Claude Opus 5.5 (High)"},
+            "claude-sonnet-5-5-low": {"displayName": "Claude Sonnet 5.5 (Low)"},
+            "claude-sonnet-5-5-medium": {"displayName": "Claude Sonnet 5.5 (Medium)"},
+            "claude-sonnet-5-5-high": {"displayName": "Claude Sonnet 5.5 (High)"},
+            "gemini-3.5-flash-lite": {"displayName": "Gemini 3.5 Flash Lite"}
+          }
+        }"#;
+
+        let rows = quota_rows_from_sources(Some(models), summary).unwrap();
+        let expected_names = vec![
+            "Gemini 4 Neon",
+            "Gemini 4 Carbon",
+            "Gemini 4 Hydrogen",
+            "Orchestrator",
+            "Claude Opus 5.5",
+            "Claude Sonnet 5.5",
+        ];
+
+        for window in ["5h", "weekly"] {
+            let win_rows: Vec<_> = rows.iter().filter(|r| r.window == window).collect();
+            let names: Vec<&str> = win_rows.iter().map(|r| r.model_name.as_str()).collect();
+            assert_eq!(names, expected_names, "mismatch for window {window}");
+
+            let primary: Vec<&str> = win_rows
+                .iter()
+                .filter(|r| r.is_primary)
+                .map(|r| r.model_name.as_str())
+                .collect();
+            assert_eq!(
+                primary,
+                vec![
+                    "Gemini 4 Neon",
+                    "Gemini 4 Carbon",
+                    "Claude Opus 5.5",
+                    "Claude Sonnet 5.5",
+                ]
+            );
+        }
+
+        let orch = rows
+            .iter()
+            .find(|r| r.model_name == "Orchestrator" && r.window == "weekly")
+            .unwrap();
+        assert_eq!(orch.pool_group.as_deref(), Some("Gemini"));
+        assert_eq!(orch.percent_remaining, 85);
+
+        let claude_weekly = rows
+            .iter()
+            .find(|r| r.model_name == "Claude Opus 5.5" && r.window == "weekly")
+            .unwrap();
+        assert_eq!(claude_weekly.reset_at, "");
+    }
+
+    #[test]
+    fn partial_agent_sorts_prefers_summary_group_descriptions_over_legacy_catalog_models() {
+        let summary = r#"{
+          "groups": [
+            {
+              "displayName": "Gemini Models",
+              "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)",
+              "buckets": [
+                {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.72, "resetTime": "2026-12-11T02:04:12Z"},
+                {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.64, "resetTime": "2026-12-04T07:04:12Z"}
+              ]
+            },
+            {
+              "displayName": "Claude and GPT models",
+              "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+              "buckets": [
+                {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1.0, "resetTime": "1970-01-01T00:00:00Z"},
+                {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0, "resetTime": "1970-01-01T00:00:00Z"}
+              ]
+            }
+          ]
+        }"#;
+        let models = r#"{
+          "agentModelSorts": [{
+            "displayName": "Recommended",
+            "groups": [{
+              "modelIds": ["claude-opus-5-5-medium", "claude-sonnet-5-5-medium"]
+            }]
+          }],
+          "models": {
+            "claude-opus-5-5-medium": {"displayName": "Claude Opus 5.5 (Medium)"},
+            "claude-sonnet-5-5-medium": {"displayName": "Claude Sonnet 5.5 (Medium)"},
+            "gemini-3.5-flash-lite": {"displayName": "Gemini 3.5 Flash Lite", "recommended": true}
+          }
+        }"#;
+
+        let rows = quota_rows_from_sources(Some(models), summary).unwrap();
+        for window in ["5h", "weekly"] {
+            let names: Vec<&str> = rows
+                .iter()
+                .filter(|r| r.window == window)
+                .map(|r| r.model_name.as_str())
+                .collect();
+            assert!(names.contains(&"Gemini 4 Neon"), "missing Gemini 4 Neon in {window}");
+            assert!(names.contains(&"Gemini 4 Carbon"), "missing Gemini 4 Carbon in {window}");
+            assert!(names.contains(&"Gemini 4 Hydrogen"), "missing Gemini 4 Hydrogen in {window}");
+            assert!(names.contains(&"Orchestrator"), "missing Orchestrator in {window}");
+            assert!(!names.contains(&"Gemini 3.5 Flash Lite"), "legacy model leaked in {window}");
+        }
+    }
+
+    #[test]
+    fn aicode_refresh_window_label_and_non_gemini_id_classification() {
+        let summary = r#"{
+          "groups": [
+            {
+              "displayName": "Gemini Models",
+              "buckets": [
+                {"bucketId": "gemini-weekly", "refreshWindowLabel": "weekly", "remainingFraction": 0.90, "resetTime": "2026-12-11T02:04:12Z"},
+                {"bucketId": "gemini-5h", "refreshWindowLabel": "5h", "remainingFraction": 0.60, "resetTime": "2026-12-04T07:04:12Z"}
+              ]
+            }
+          ]
+        }"#;
+        let models = r#"{
+          "agentModelSorts": [{
+            "groups": [{
+              "modelIds": ["MODEL_PLACEHOLDER_M42"]
+            }]
+          }],
+          "models": {
+            "MODEL_PLACEHOLDER_M42": {"displayName": "Gemini 4 Neon (High)"}
+          }
+        }"#;
+
+        let rows = quota_rows_from_sources(Some(models), summary).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| r.model_name == "Gemini 4 Neon (High)" && r.window == "5h" && r.percent_remaining == 60 && r.pool_group.as_deref() == Some("Gemini")));
+        assert!(rows.iter().any(|r| r.model_name == "Gemini 4 Neon (High)" && r.window == "weekly" && r.percent_remaining == 90 && r.pool_group.as_deref() == Some("Gemini")));
+    }
+
+    #[test]
+    fn explicit_gemini_group_wins_over_earlier_empty_or_other_group_and_non_string_project_preserves_tier() {
+        let summary = r#"{
+          "groups": [
+            {
+              "displayName": "Other",
+              "buckets": []
+            },
+            {
+              "displayName": "Gemini Models",
+              "buckets": [
+                {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.77, "resetTime": "2026-12-11T02:04:12Z"},
+                {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.66, "resetTime": "2026-12-04T07:04:12Z"}
+              ]
+            }
+          ]
+        }"#;
+        let models = r#"{
+          "agentModelSorts": [{
+            "groups": [{
+              "modelIds": ["gemini-4-neon-high"]
+            }]
+          }],
+          "models": {
+            "gemini-4-neon-high": {"displayName": "Gemini 4 Neon (High)"},
+            "experimental-other-model": {"displayName": "Experimental Helper"}
+          }
+        }"#;
+
+        let rows = quota_rows_from_sources(Some(models), summary).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| r.model_name == "Gemini 4 Neon (High)" && r.window == "5h" && r.percent_remaining == 66));
+        assert!(rows.iter().any(|r| r.model_name == "Gemini 4 Neon (High)" && r.window == "weekly" && r.percent_remaining == 77));
+
+        let lca = r#"{
+          "paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
+          "cloudaicompanionProject": {"id": "obj-proj-1"}
+        }"#;
+        let (tier, project) = parse_load_code_assist(lca);
+        assert_eq!(tier.as_deref(), Some("PRO"));
+        assert_eq!(project.as_deref(), Some("obj-proj-1"));
     }
 }

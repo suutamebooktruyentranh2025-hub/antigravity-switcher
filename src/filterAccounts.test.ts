@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   countTiers,
   formatResetCountdown,
+  formatResetLabel,
   groupQuotaByPool,
   isAccountCritical,
   isRapidSwitch,
+  isReadyResetAt,
   lockedModelsForAccount,
   primaryRowsForWindow,
   quotaTone,
@@ -94,6 +96,23 @@ describe("account filters", () => {
     const now_ms = Date.parse("2026-10-09T12:00:00Z");
     expect(formatResetCountdown("2026-10-09T16:54:00Z", now_ms)).toBe("4h 54m");
     expect(formatResetCountdown("2026-10-10T16:00:00Z", now_ms)).toBe("1d 4h");
+    expect(formatResetCountdown("1970-01-01T00:00:00Z", now_ms)).toBe("");
+    expect(isReadyResetAt("")).toBe(true);
+    expect(isReadyResetAt("1970-01-01T00:00:00Z")).toBe(true);
+    expect(isReadyResetAt("invalid")).toBe(false);
+    expect(isReadyResetAt("2026-10-09T16:54:00Z")).toBe(false);
+    expect(formatResetLabel("1970-01-01T00:00:00Z", now_ms, "Sẵn sàng")).toEqual({
+      text: "Sẵn sàng",
+      is_countdown: false,
+    });
+    expect(formatResetLabel("2026-10-09T16:54:00Z", now_ms, "Sẵn sàng")).toEqual({
+      text: "4h 54m",
+      is_countdown: true,
+    });
+    expect(formatResetLabel("invalid", now_ms, "Sẵn sàng")).toEqual({
+      text: "N/A",
+      is_countdown: false,
+    });
   });
 
   it("detects critical quota only when all 5h models have <= 5% remaining", () => {

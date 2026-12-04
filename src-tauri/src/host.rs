@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -10,8 +11,8 @@ use crate::oauth::oauth_client_from_env;
 use crate::quota::{
     antigravity_user_agent, classify_refresh_failure, fetch_available_models_body,
     load_code_assist_body, parse_load_code_assist, quota_rows_from_catalog_only,
-    quota_rows_from_sources, QuotaRow, RefreshFailure, ANTIGRAVITY_CLIENT_VERSION,
-    MODEL_CATALOG_HOSTS, QUOTA_SUMMARY_HOSTS, TIER_HOSTS,
+    quota_rows_from_sources, retrieve_user_quota_summary_body, QuotaRow, RefreshFailure,
+    ANTIGRAVITY_CLIENT_VERSION, MODEL_CATALOG_HOSTS, QUOTA_SUMMARY_HOSTS, TIER_HOSTS,
 };
 use crate::session::{
     decode_standalone_backup, email_from_live_stores, encode_jetski_token_file,
@@ -655,6 +656,84 @@ pub fn open_browser(url: &str) -> bool {
     }
 }
 
+const ACCESS_TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(300);
+
+#[derive(Clone)]
+struct CachedAccessToken {
+    access_token: String,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct AccessTokenCache {
+    entries: HashMap<String, CachedAccessToken>,
+}
+
+impl AccessTokenCache {
+    fn get_valid(&self, fingerprint: &str, now: Instant, margin: Duration) -> Option<String> {
+        let entry = self.entries.get(fingerprint)?;
+        if now.checked_add(margin).is_some_and(|cutoff| cutoff < entry.expires_at) {
+            Some(entry.access_token.clone())
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, fingerprint: String, access_token: String, ttl: Duration, now: Instant) {
+        self.entries.insert(
+            fingerprint,
+            CachedAccessToken {
+                access_token,
+                expires_at: now + ttl,
+            },
+        );
+    }
+
+    fn evict(&mut self, fingerprint: &str) {
+        self.entries.remove(fingerprint);
+    }
+}
+
+static ACCESS_TOKEN_CACHE: OnceLock<Mutex<AccessTokenCache>> = OnceLock::new();
+
+fn access_token_cache() -> &'static Mutex<AccessTokenCache> {
+    ACCESS_TOKEN_CACHE.get_or_init(|| Mutex::new(AccessTokenCache::default()))
+}
+
+pub fn evict_cached_access_token(fingerprint: &str) {
+    if let Ok(mut guard) = access_token_cache().lock() {
+        guard.evict(fingerprint);
+    }
+}
+
+pub fn any_antigravity_process_running() -> bool {
+    MacIdeProcess::new().is_running()
+}
+
+fn session_ttl_from_expiry(expiry_rfc3339: &str) -> Duration {
+    let Ok(expiry_dt) = chrono::DateTime::parse_from_rfc3339(expiry_rfc3339) else {
+        return Duration::from_secs(3600);
+    };
+    let remaining_secs = expiry_dt
+        .with_timezone(&chrono::Utc)
+        .signed_duration_since(chrono::Utc::now())
+        .num_seconds();
+    Duration::from_secs(remaining_secs.clamp(60, 7200) as u64)
+}
+
+fn error_looks_like_expired_access_token(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("401") || lower.contains("unauthenticated") || lower.contains("invalid_token")
+}
+
+fn cache_fresh_session(fresh: &FreshSession) {
+    let ttl = session_ttl_from_expiry(&fresh.expiry_rfc3339);
+    let fp = token_fingerprint(&fresh.refresh_token);
+    if let Ok(mut guard) = access_token_cache().lock() {
+        guard.insert(fp, fresh.access_token.clone(), ttl, Instant::now());
+    }
+}
+
 pub fn refresh_access_session(refresh_token: &str) -> Result<FreshSession, RefreshFailure> {
     let (client_id, client_secret) = oauth_client_from_env().map_err(RefreshFailure::KeepSnapshot)?;
     let client = http_client().map_err(RefreshFailure::KeepSnapshot)?;
@@ -676,7 +755,9 @@ pub fn refresh_access_session(refresh_token: &str) -> Result<FreshSession, Refre
     if !(200..300).contains(&status_code) {
         return Err(classify_refresh_failure(Some(status_code), &body_text));
     }
-    parse_token_body(&body_text, refresh_token).map_err(RefreshFailure::KeepSnapshot)
+    let fresh = parse_token_body(&body_text, refresh_token).map_err(RefreshFailure::KeepSnapshot)?;
+    cache_fresh_session(&fresh);
+    Ok(fresh)
 }
 
 pub fn exchange_auth_code(
@@ -701,7 +782,9 @@ pub fn exchange_auth_code(
     if !(200..300).contains(&status_code) {
         return Err(format!("Đổi mã đăng nhập lỗi: {body_text}"));
     }
-    parse_token_body(&body_text, "")
+    let fresh = parse_token_body(&body_text, "")?;
+    cache_fresh_session(&fresh);
+    Ok(fresh)
 }
 
 pub fn fetch_user_email(access_token: &str) -> Result<String, String> {
@@ -730,7 +813,7 @@ pub fn fetch_quota_snapshot(access_token: &str) -> Result<(Vec<QuotaRow>, Option
         &client,
         access_token,
         &QUOTA_SUMMARY_HOSTS,
-        &serde_json::json!({}),
+        &retrieve_user_quota_summary_body(project_id.as_deref()),
         &client_version,
     );
     let models_result = post_cloud_code_json(
@@ -822,18 +905,53 @@ pub fn apply_quota_refresh<V: TokenVault>(
 }
 
 fn fetch_quota_outcome(refresh_token: &str) -> QuotaOutcome {
+    let fp = token_fingerprint(refresh_token);
+    let cached_token = access_token_cache().lock().ok().and_then(|guard| {
+        guard.get_valid(&fp, Instant::now(), ACCESS_TOKEN_REFRESH_MARGIN)
+    });
+
+    if let Some(access_token) = cached_token {
+        match fetch_quota_snapshot(&access_token) {
+            Ok((quota, tier)) => {
+                return QuotaOutcome {
+                    refreshed_token: None,
+                    result: QuotaResult::Fetched { quota, tier },
+                };
+            }
+            Err(error) if !error_looks_like_expired_access_token(&error) => {
+                return QuotaOutcome {
+                    refreshed_token: None,
+                    result: refresh_failure_result(classify_refresh_failure(None, &error)),
+                };
+            }
+            Err(_) => {
+                evict_cached_access_token(&fp);
+            }
+        }
+    }
+
     let fresh_session = match refresh_access_session(refresh_token) {
         Ok(session) => session,
         Err(failure) => {
+            evict_cached_access_token(&fp);
             return QuotaOutcome {
                 refreshed_token: None,
                 result: refresh_failure_result(failure),
-            }
+            };
         }
     };
+    let new_fp = token_fingerprint(&fresh_session.refresh_token);
+    if new_fp != fp {
+        evict_cached_access_token(&fp);
+    }
     let result = match fetch_quota_snapshot(&fresh_session.access_token) {
         Ok((quota, tier)) => QuotaResult::Fetched { quota, tier },
-        Err(error) => refresh_failure_result(classify_refresh_failure(None, &error)),
+        Err(error) => {
+            if error_looks_like_expired_access_token(&error) {
+                evict_cached_access_token(&new_fp);
+            }
+            refresh_failure_result(classify_refresh_failure(None, &error))
+        }
     };
     QuotaOutcome {
         refreshed_token: Some(fresh_session.refresh_token),
@@ -873,7 +991,7 @@ fn fetch_code_assist_info(
                 reqwest::header::USER_AGENT,
                 antigravity_user_agent(client_version),
             )
-            .json(&load_code_assist_body())
+            .json(&load_code_assist_body(client_version))
             .send()
         else {
             continue;
@@ -1473,5 +1591,49 @@ mod tests {
         assert_eq!(ides.len(), 2);
         assert!(ides[0].ends_with("Programs/Antigravity IDE/Antigravity IDE.exe"));
         assert!(ides[1].ends_with("Antigravity IDE/Antigravity IDE.exe"));
+    }
+
+    #[test]
+    fn access_token_cache_reuses_valid_token_and_expires_within_margin() {
+        let mut cache = AccessTokenCache::default();
+        let start = Instant::now();
+        cache.insert(
+            "fp-1".into(),
+            "ya29.valid".into(),
+            Duration::from_secs(3600),
+            start,
+        );
+        assert_eq!(
+            cache.get_valid("fp-1", start + Duration::from_secs(3299), ACCESS_TOKEN_REFRESH_MARGIN).as_deref(),
+            Some("ya29.valid")
+        );
+        // Within 5-minute safety margin -> treated as expired.
+        assert_eq!(
+            cache.get_valid("fp-1", start + Duration::from_secs(3300), ACCESS_TOKEN_REFRESH_MARGIN),
+            None
+        );
+        cache.evict("fp-1");
+        assert_eq!(
+            cache.get_valid("fp-1", start + Duration::from_secs(10), ACCESS_TOKEN_REFRESH_MARGIN),
+            None
+        );
+    }
+
+    #[test]
+    fn expired_access_token_error_detection_matches_401_only() {
+        assert!(error_looks_like_expired_access_token("Hạn mức trả 401 Unauthorized"));
+        assert!(error_looks_like_expired_access_token("Request failed: UNAUTHENTICATED"));
+        assert!(error_looks_like_expired_access_token("invalid_token"));
+        assert!(!error_looks_like_expired_access_token("Hạn mức trả 403 Forbidden"));
+        assert!(!error_looks_like_expired_access_token("timeout"));
+    }
+
+    #[test]
+    fn session_ttl_clamps_invalid_and_extreme_expiries() {
+        assert_eq!(session_ttl_from_expiry("not-a-date"), Duration::from_secs(3600));
+        let past = (chrono::Utc::now() - chrono::Duration::seconds(10)).to_rfc3339();
+        assert_eq!(session_ttl_from_expiry(&past), Duration::from_secs(60));
+        let far_future = (chrono::Utc::now() + chrono::Duration::seconds(20_000)).to_rfc3339();
+        assert_eq!(session_ttl_from_expiry(&far_future), Duration::from_secs(7200));
     }
 }

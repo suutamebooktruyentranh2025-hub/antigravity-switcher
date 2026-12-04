@@ -1,10 +1,58 @@
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::commands::AppState;
 use crate::host::apply_quota_refresh;
-use crate::tray::{account_warning_status, update_tray_icon_state};
+use crate::switcher::SwitchGuard;
+use crate::tray::account_warning_status;
+
+pub const ACTIVE_REFRESH_TTL: Duration = Duration::from_secs(60);
+
+static ACTIVE_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static LAST_OPEN_REFRESH_ATTEMPT: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+
+fn last_open_refresh_attempt() -> &'static Mutex<Option<(String, Instant)>> {
+    LAST_OPEN_REFRESH_ATTEMPT.get_or_init(|| Mutex::new(None))
+}
+
+pub fn attempt_within_cooldown(
+    last_attempt: Option<(&str, Instant)>,
+    account_id: &str,
+    now: Instant,
+    ttl: Duration,
+) -> bool {
+    let Some((last_id, ts)) = last_attempt else {
+        return false;
+    };
+    last_id == account_id && now.saturating_duration_since(ts) < ttl
+}
+
+pub fn is_quota_stale(
+    quota_refreshed_at: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+    ttl: Duration,
+) -> bool {
+    let Some(raw) = quota_refreshed_at.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(raw) else {
+        return true;
+    };
+    let elapsed = now.signed_duration_since(parsed.with_timezone(&chrono::Utc));
+    let threshold = chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::seconds(60));
+    elapsed >= threshold
+}
+
+pub fn should_refresh_on_open(
+    needs_relogin: bool,
+    quota_refreshed_at: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+    ttl: Duration,
+) -> bool {
+    !needs_relogin && is_quota_stale(quota_refreshed_at, now, ttl)
+}
 
 #[derive(Clone, Default)]
 pub struct SchedulerWakeup {
@@ -51,9 +99,17 @@ pub fn start_hourly_quota_worker(app: AppHandle) {
 
     let wakeup = app.state::<AppState>().scheduler_wakeup.clone();
     std::thread::spawn(move || {
-        // Kiểm tra hạn mức ngay sau khi mở ứng dụng 2 giây để luôn có dữ liệu mới nhất
+        // Kiểm tra hạn mức ngay sau khi mở ứng dụng 2 giây nếu dữ liệu đã cũ (> TTL)
         if !wakeup.wait_or_wake(Duration::from_secs(2)) {
-            check_and_refresh_current_account(&app);
+            let enabled = app
+                .state::<AppState>()
+                .store
+                .lock()
+                .map(|store| store.read_auto_check_quota())
+                .unwrap_or(false);
+            if should_run_background_quota_check(enabled, crate::host::any_antigravity_process_running()) {
+                refresh_current_account_if_stale(&app, ACTIVE_REFRESH_TTL);
+            }
         }
 
         loop {
@@ -119,6 +175,10 @@ pub fn check_ide_account_change(app: &AppHandle) {
     }
 }
 
+pub fn should_run_background_quota_check(auto_check_enabled: bool, ide_running: bool) -> bool {
+    auto_check_enabled && ide_running
+}
+
 pub fn check_and_refresh_current_account(app: &AppHandle) {
     let state = app.state::<AppState>();
     let enabled = {
@@ -128,39 +188,80 @@ pub fn check_and_refresh_current_account(app: &AppHandle) {
         store.read_auto_check_quota()
     };
 
-    if !enabled {
+    if !should_run_background_quota_check(enabled, crate::host::any_antigravity_process_running()) {
         return;
     }
 
     refresh_current_account_now(app);
 }
 
-pub fn refresh_current_account_now(app: &AppHandle) {
+fn run_active_account_refresh(app: &AppHandle, ttl: Option<Duration>) {
+    let Some(_guard) = SwitchGuard::acquire(&ACTIVE_REFRESH_IN_FLIGHT) else {
+        return;
+    };
+
     let state = app.state::<AppState>();
-    let current_account_id = {
+    let target_account_id = {
         let Ok(mut store) = state.store.lock() else {
             return;
         };
         let _ = crate::host::align_store_with_live_session(&mut store);
-        store.current_account_id().unwrap_or(None)
+        let Some(account_id) = store.current_account_id().unwrap_or(None) else {
+            return;
+        };
+        if let Some(ttl) = ttl {
+            let Ok(record) = store.read_record(&account_id) else {
+                return;
+            };
+            if !should_refresh_on_open(
+                record.needs_relogin,
+                record.quota_refreshed_at.as_deref(),
+                chrono::Utc::now(),
+                ttl,
+            ) {
+                return;
+            }
+            let now_inst = Instant::now();
+            if let Ok(mut guard) = last_open_refresh_attempt().lock() {
+                let last_ref = guard.as_ref().map(|(id, ts)| (id.as_str(), *ts));
+                if attempt_within_cooldown(last_ref, &account_id, now_inst, ttl) {
+                    return;
+                }
+                *guard = Some((account_id.clone(), now_inst));
+            }
+        }
+        account_id
     };
 
-    let Some(account_id) = current_account_id else {
-        return;
-    };
+    let _ = app.emit("refreshing-account", Some(&target_account_id));
 
-    let _ = app.emit("refreshing-account", Some(&account_id));
-
-    let refresh_result = apply_quota_refresh(&state.store, &account_id);
+    let refresh_result = apply_quota_refresh(&state.store, &target_account_id);
 
     let _ = app.emit("refreshing-account", None::<String>);
 
     if let Ok(record) = refresh_result {
-        let warning = account_warning_status(&record);
-        update_tray_icon_state(app, warning);
+        let _ = account_warning_status(&record);
         crate::tray::refresh(app);
         let _ = app.emit("accounts-changed", ());
     }
+}
+
+pub fn refresh_current_account_now(app: &AppHandle) {
+    run_active_account_refresh(app, None);
+}
+
+pub fn refresh_current_account_if_stale(app: &AppHandle, ttl: Duration) {
+    run_active_account_refresh(app, Some(ttl));
+}
+
+pub fn trigger_refresh_if_stale(app: &AppHandle) {
+    if ACTIVE_REFRESH_IN_FLIGHT.load(Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        refresh_current_account_if_stale(&app, ACTIVE_REFRESH_TTL);
+    });
 }
 
 #[cfg(test)]
@@ -186,5 +287,89 @@ mod tests {
     fn scheduler_wakeup_times_out_when_not_notified() {
         let wakeup = SchedulerWakeup::new();
         assert!(!wakeup.wait_or_wake(Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn background_quota_check_requires_both_setting_and_running_ide() {
+        assert!(should_run_background_quota_check(true, true));
+        assert!(!should_run_background_quota_check(true, false));
+        assert!(!should_run_background_quota_check(false, true));
+        assert!(!should_run_background_quota_check(false, false));
+    }
+
+    #[test]
+    fn quota_staleness_respects_ttl_and_skips_relogin_accounts() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-04T04:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let ttl = Duration::from_secs(60);
+
+        assert!(should_refresh_on_open(false, None, now, ttl));
+        assert!(should_refresh_on_open(false, Some("  "), now, ttl));
+        assert!(should_refresh_on_open(false, Some("not-a-timestamp"), now, ttl));
+
+        assert!(!should_refresh_on_open(
+            false,
+            Some("2026-12-04T03:59:01Z"),
+            now,
+            ttl,
+        ));
+        assert!(should_refresh_on_open(
+            false,
+            Some("2026-12-04T03:59:00Z"),
+            now,
+            ttl,
+        ));
+        // Future clock skew treated as fresh
+        assert!(!should_refresh_on_open(
+            false,
+            Some("2026-12-04T04:05:00Z"),
+            now,
+            ttl,
+        ));
+        // Needs relogin skipped even if stale
+        assert!(!should_refresh_on_open(true, None, now, ttl));
+        assert!(!should_refresh_on_open(
+            true,
+            Some("2026-12-04T03:00:00Z"),
+            now,
+            ttl,
+        ));
+    }
+
+    #[test]
+    fn in_flight_guard_blocks_concurrent_acquisition_and_releases_on_drop() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        {
+            let guard = SwitchGuard::acquire(&flag);
+            assert!(guard.is_some());
+            assert!(SwitchGuard::acquire(&flag).is_none());
+        }
+        assert!(SwitchGuard::acquire(&flag).is_some());
+    }
+
+    #[test]
+    fn open_refresh_attempt_cooldown_throttles_same_account_failures() {
+        let ttl = Duration::from_secs(60);
+        let t0 = Instant::now();
+        assert!(!attempt_within_cooldown(None, "acc-1", t0, ttl));
+        assert!(attempt_within_cooldown(
+            Some(("acc-1", t0)),
+            "acc-1",
+            t0 + Duration::from_secs(30),
+            ttl
+        ));
+        assert!(!attempt_within_cooldown(
+            Some(("acc-1", t0)),
+            "acc-2",
+            t0 + Duration::from_secs(30),
+            ttl
+        ));
+        assert!(!attempt_within_cooldown(
+            Some(("acc-1", t0)),
+            "acc-1",
+            t0 + Duration::from_secs(60),
+            ttl
+        ));
     }
 }

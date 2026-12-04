@@ -1,6 +1,6 @@
 import { CircularGauge } from "../CircularGauge";
 import {
-  formatResetCountdown,
+  formatResetLabel,
   isAccountCritical,
   primaryRowsForWindow,
   rowsForWindow,
@@ -156,7 +156,7 @@ export function ActiveHeroSection({
                     key={`bento-hero-${row.model_name}-${row.window}-${row.reset_at}`}
                     model_name={row.model_name}
                     percent={row.percent_remaining}
-                    reset_text={formatResetCountdown(row.reset_at, now_ms) || (row.reset_at ? "N/A" : t("quota_ready"))}
+                    reset_text={formatResetLabel(row.reset_at, now_ms, t("quota_ready")).text}
                     window_label={row.window === "5h" ? "5H" : t("week")}
                     pool_group={row.pool_group}
                   />

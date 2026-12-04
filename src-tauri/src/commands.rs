@@ -10,9 +10,9 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::account_store::{AccountRecord, AccountStore};
 use crate::host::{
     active_product_name, align_store_with_live_session, app_support_dir, apply_quota_refresh,
-    exchange_auth_code, fetch_quota_snapshot, fetch_user_email, launch_at_login_enabled,
-    open_browser, set_launch_at_login, GoogleRefresher, MacIdeProcess, MacIdeSession,
-    MacTokenVault,
+    evict_cached_access_token, exchange_auth_code, fetch_quota_snapshot, fetch_user_email,
+    launch_at_login_enabled, open_browser, set_launch_at_login, GoogleRefresher, MacIdeProcess,
+    MacIdeSession, MacTokenVault,
 };
 use crate::oauth::{build_auth_url, callback_page, oauth_client_from_env, parse_callback_request, OAUTH_WAIT_SECONDS};
 use crate::switcher::{switch_to_account, IdeProcess, SwitchError, SwitchGuard};
@@ -307,9 +307,18 @@ pub fn relaunch_antigravity() -> Result<(), String> {
 
 #[tauri::command(async)]
 pub fn delete_account(app: AppHandle, account_id: String, state: State<'_, AppState>) -> Result<(), String> {
-    let mut store = state.store.lock().map_err(|error| error.to_string())?;
-    store.delete_account(&account_id)?;
-    drop(store);
+    let token_fingerprint = {
+        let mut store = state.store.lock().map_err(|error| error.to_string())?;
+        let fp = store
+            .read_record(&account_id)
+            .ok()
+            .map(|record| record.token_fingerprint);
+        store.delete_account(&account_id)?;
+        fp
+    };
+    if let Some(fp) = token_fingerprint.filter(|value| !value.is_empty()) {
+        evict_cached_access_token(&fp);
+    }
     crate::tray::refresh(&app);
     Ok(())
 }

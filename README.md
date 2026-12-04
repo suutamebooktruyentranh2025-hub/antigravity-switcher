@@ -165,3 +165,31 @@ npm run tauri dev
 | Cấu hình giao diện, theme | LocalStorage bên trong webview của ứng dụng |
 
 > **Lưu ý bảo mật:** Xóa tài khoản trong Switcher chỉ gỡ tài khoản khỏi danh sách lưu trữ của app. Phiên đang đăng nhập hiện tại trong Antigravity IDE vẫn được giữ nguyên.
+
+---
+
+## ⚠️ Lưu ý & Rủi ro khi sử dụng
+
+> **Miễn trừ trách nhiệm:** Đây là công cụ mã nguồn mở độc lập, **không** liên kết hay được bảo trợ bởi Google. Việc sử dụng công cụ do bạn tự cân nhắc và tự chịu trách nhiệm theo Điều khoản Dịch vụ (ToS) của Google / Antigravity.
+
+* **Rủi ro vi phạm Điều khoản Dịch vụ (ToS) & khóa quyền Antigravity:**
+  * Điều khoản của Google Antigravity / Gemini Code Assist nghiêm cấm việc **xoay vòng nhiều tài khoản để vượt giới hạn hạn mức** (*account pooling / quota circumvention*) và việc **dùng công cụ bên thứ 3** can thiệp OAuth token, ghi đè Keychain hoặc gọi trực tiếp các endpoint nội bộ ngoài ứng dụng chính thức.
+  * Hệ thống anti-abuse tự động có thể gắn cờ khi phát hiện nhiều tài khoản luân phiên trên cùng một máy / cùng IP hoặc polling quota liên tục, dẫn đến **chặn quyền truy cập dịch vụ Antigravity** (lỗi `403 PERMISSION_DENIED` hoặc thông báo vi phạm ToS).
+  * Theo chính sách cập nhật của Google, các xử phạt liên quan đến Antigravity thường chỉ **khóa ở cấp dịch vụ Antigravity** (không khóa toàn bộ Gmail, Drive, Photos), tuy nhiên **không có gì đảm bảo 100%** nếu hệ thống đánh giá là lạm dụng nghiêm trọng.
+* **Rủi ro đối với tài khoản trong Google Family Group:**
+  * Gói Google One / Google AI Pro của cả gia đình thường không tự động bị hủy khi một thành viên bị chặn Antigravity, nhưng **có rủi ro bị quét dây chuyền (cascade ban)** cho nhiều tài khoản trong cùng Family nếu dùng chung một thiết bị / IP để luân phiên gom quota.
+  * Nếu tài khoản bị gắn cờ là **Family Manager (chủ nhóm trả tiền)**, rủi ro ảnh hưởng tới quyền lợi chia sẻ của cả nhóm sẽ cao hơn.
+* **Khuyến nghị giảm thiểu rủi ro:**
+  * **Không** đưa tài khoản Google chính quan trọng (chứa Gmail, Drive, thanh toán) hoặc tài khoản chủ Family vào vòng xoay nhiều tài khoản.
+  * Tránh cày cạn quota rồi chuyển liên tiếp qua nhiều tài khoản trên cùng một máy / IP.
+  * Nên tắt hoặc giãn dài chu kỳ **tự động kiểm tra hạn mức nền** và hạn chế bấm làm mới toàn bộ tài khoản liên tục.
+* **Khiếu nại nếu tài khoản bị khóa nhầm:**
+  1. Vào [Google Account Permissions](https://myaccount.google.com/permissions) gỡ quyền các công cụ/app bên thứ 3 không chính thức (nếu có) và quay lại dùng Antigravity IDE chính thức.
+  2. Bấm nút **Submit an appeal** ngay trên màn hình báo lỗi (đăng nhập đúng tài khoản bị khóa), gửi kèm **Error ID** và trình bày ngắn gọn mục đích lập trình hợp lệ.
+  3. **Chỉ gửi 1 lần duy nhất** (gửi lặp lại sẽ bị đẩy xuống cuối hàng đợi); thời gian xử lý thông thường khoảng **48–72 giờ**.
+
+---
+
+## 📄 Giấy phép (License)
+
+Phát hành theo giấy phép [MIT License](LICENSE). Phần mềm được cung cấp nguyên trạng (*"AS IS"*), không kèm bất kỳ bảo đảm nào; tác giả và người đóng góp không chịu trách nhiệm đối với mọi rủi ro khóa tài khoản hoặc thiệt hại phát sinh trong quá trình sử dụng.

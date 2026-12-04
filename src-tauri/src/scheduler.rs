@@ -157,9 +157,14 @@ pub fn start_hourly_quota_worker(app: AppHandle) {
     let app_ide_watcher = app.clone();
     // Giám sát nhẹ thay đổi tài khoản trong Antigravity IDE (mỗi 15 giây)
     std::thread::spawn(move || {
+        let mut tick: u8 = 0;
         loop {
             std::thread::sleep(Duration::from_secs(15));
             check_ide_account_change(&app_ide_watcher);
+            tick = tick.wrapping_add(1);
+            if tick % 4 == 0 {
+                crate::tray::refresh_tooltip(&app_ide_watcher);
+            }
         }
     });
 

@@ -158,10 +158,7 @@ export function AccountGridCard({
                   >
                     {row.model_name}
                   </span>
-                  <span className="bento-mini-meta">
-                    {countdown ? <span className="bento-mini-reset mono">{countdown}</span> : null}
-                    <span className="bento-mini-pct mono">{row.percent_remaining}%</span>
-                  </span>
+                  <span className="bento-mini-pct mono">{row.percent_remaining}%</span>
                 </div>
                 <div className="bento-mini-track">
                   <div
@@ -169,6 +166,11 @@ export function AccountGridCard({
                     style={{ width: `${Math.max(0, Math.min(100, row.percent_remaining))}%` }}
                   />
                 </div>
+                {countdown ? (
+                  <div className="bento-mini-reset-line mono" title={t("resets_in", { time: countdown })}>
+                    {t("resets_in_short", { time: countdown })}
+                  </div>
+                ) : null}
               </div>
             );
           })}
@@ -269,18 +271,21 @@ export function AccountListRow({
           <>
             {quota_rows.map((row) => {
               const tone = quotaTone(row.percent_remaining);
+              const countdown = formatResetCountdown(row.reset_at, now_ms);
+              const reset_suffix = countdown ? ` • ${t("resets_in", { time: countdown })}` : "";
               return (
                 <div
                   key={`${row.model_name}-${row.window}`}
                   className={`compact-quota-chip ${tone}`}
                   title={
                     row.pool_group
-                      ? `${row.model_name} (${row.pool_group}): ${row.percent_remaining}%`
-                      : `${row.model_name}: ${row.percent_remaining}%`
+                      ? `${row.model_name} (${row.pool_group}): ${row.percent_remaining}%${reset_suffix}`
+                      : `${row.model_name}: ${row.percent_remaining}%${reset_suffix}`
                   }
                 >
                   <span className="compact-quota-name">{row.model_name}</span>
                   <span className="compact-quota-pct mono">{row.percent_remaining}%</span>
+                  {countdown ? <span className="compact-quota-reset mono">· {countdown}</span> : null}
                 </div>
               );
             })}

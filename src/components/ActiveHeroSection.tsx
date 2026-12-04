@@ -174,16 +174,22 @@ export function ActiveHeroSection({
           ) : (
             <>
               <div className="bento-gauges-row">
-                {current_primary_rows.map((row) => (
-                  <CircularGauge
-                    key={`bento-hero-${row.model_name}-${row.window}-${row.reset_at}`}
-                    model_name={row.model_name}
-                    percent={row.percent_remaining}
-                    reset_text={formatResetLabel(row.reset_at, now_ms, t("quota_ready")).text}
-                    window_label={row.window === "5h" ? "5H" : t("week")}
-                    pool_group={row.pool_group}
-                  />
-                ))}
+                {current_primary_rows.map((row) => {
+                  const reset_status = formatResetLabel(row.reset_at, now_ms, t("quota_ready"));
+                  const reset_text = reset_status.is_countdown
+                    ? t("resets_in_short", { time: reset_status.text })
+                    : reset_status.text;
+                  return (
+                    <CircularGauge
+                      key={`bento-hero-${row.model_name}-${row.window}-${row.reset_at}`}
+                      model_name={row.model_name}
+                      percent={row.percent_remaining}
+                      reset_text={reset_text}
+                      window_label={row.window === "5h" ? "5H" : t("week")}
+                      pool_group={row.pool_group}
+                    />
+                  );
+                })}
               </div>
               {current_rows.length > 0 ? (
                 <div className="bento-gauges-footer">

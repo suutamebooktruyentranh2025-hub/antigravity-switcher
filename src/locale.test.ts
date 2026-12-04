@@ -36,6 +36,8 @@ test("english replaces placeholders and known host messages", () => {
   expect(translate("en", "no_active_account")).toBe("No active account connected");
   expect(translate("en", "safe_mode")).toBe("Safe Mode (Anti-Abuse Guard)");
   expect(translate("vi", "protected_badge")).toBe("Được bảo vệ");
+  expect(translate("vi", "resets_in_short", { time: "2h 46m" })).toBe("Reset sau 2h 46m");
+  expect(translate("en", "resets_in_short", { time: "5d 19h" })).toBe("Resets in 5d 19h");
   expect(
     localizeHostMessage(
       "en",

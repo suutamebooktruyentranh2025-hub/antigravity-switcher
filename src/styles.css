@@ -437,7 +437,9 @@ button, input { font: inherit; }
   display: flex;
   align-items: center;
   justify-content: center;
+  flex-wrap: wrap;
   gap: 6px;
+  row-gap: 2px;
   font-size: 10px;
   color: var(--muted);
 }
@@ -625,21 +627,24 @@ button, input { font: inherit; }
 .bento-mini-bar-labels {
   display: flex;
   justify-content: space-between;
+  align-items: center;
+  gap: 8px;
   font-size: 11px;
 }
 
-.bento-mini-name { color: var(--muted); }
-.bento-mini-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-.bento-mini-reset {
+.bento-mini-name {
   color: var(--muted);
-  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
-.bento-mini-pct { font-weight: 700; color: var(--text); }
+.bento-mini-pct { font-weight: 700; color: var(--text); flex-shrink: 0; }
+.bento-mini-reset-line {
+  font-size: 10px;
+  line-height: 1.25;
+  color: var(--muted);
+}
 .bento-mini-bar.success .bento-mini-pct { color: #34d399; }
 .bento-mini-bar.warning .bento-mini-pct { color: #fbbf24; }
 .bento-mini-bar.error .bento-mini-pct { color: #fb7185; }
@@ -804,6 +809,14 @@ button, input { font: inherit; }
 
 .compact-quota-pct {
   font-weight: 800;
+}
+
+.compact-quota-reset {
+  font-size: 10px;
+  opacity: 0.78;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .account-row-actions {

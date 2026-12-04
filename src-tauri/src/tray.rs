@@ -81,6 +81,7 @@ pub fn install(app: &tauri::App) -> tauri::Result<()> {
                 button_state: MouseButtonState::Down,
                 ..
             } => {
+                refresh(tray.app_handle());
                 crate::scheduler::trigger_refresh_if_stale(tray.app_handle());
             }
             _ => {}
@@ -208,6 +209,7 @@ fn apply_menu(app: &AppHandle) -> Result<(), String> {
             locale,
         )
     };
+    let now = chrono::Utc::now();
     update_tray_icon_state_with_locale(app, current_warning, &locale);
     update_tray_status_summary(
         app,
@@ -216,12 +218,13 @@ fn apply_menu(app: &AppHandle) -> Result<(), String> {
         &current_pools,
         current_summary,
         &locale,
+        now,
     );
     let copy = tray_copy(&locale);
 
     let mut pool_items = Vec::with_capacity(current_pools.len());
     for (idx, pool) in current_pools.iter().enumerate() {
-        let label = escape_menu_text(&format_pool_quota_line(pool, &locale));
+        let label = escape_menu_text(&format_pool_quota_line_at(pool, &locale, now));
         pool_items.push(
             MenuItem::with_id(app, format!("pool_info:{idx}"), label, false, None::<&str>)
                 .map_err(|error| error.to_string())?,
@@ -298,6 +301,51 @@ pub struct PoolQuotaSnapshot {
     pub pool_name: String,
     pub pct_5h: Option<i32>,
     pub pct_weekly: Option<i32>,
+    pub reset_5h: Option<String>,
+    pub reset_weekly: Option<String>,
+}
+
+fn valid_reset_timestamp(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = chrono::DateTime::parse_from_rfc3339(trimmed)
+        .ok()?
+        .with_timezone(&chrono::Utc);
+    if parsed.timestamp() <= 0 {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn pick_earlier_reset(existing: Option<String>, candidate_raw: &str) -> Option<String> {
+    let Some(candidate_ts) = valid_reset_timestamp(candidate_raw) else {
+        return existing;
+    };
+    let candidate_trimmed = candidate_raw.trim().to_string();
+    match existing.as_deref().and_then(valid_reset_timestamp) {
+        Some(existing_ts) if existing_ts <= candidate_ts => existing,
+        _ => Some(candidate_trimmed),
+    }
+}
+
+pub fn format_reset_countdown_at(
+    reset_at: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    let parsed = valid_reset_timestamp(reset_at)?;
+    let total_minutes = parsed.signed_duration_since(now).num_minutes().max(0);
+    let day_count = total_minutes / (60 * 24);
+    let hour_count = (total_minutes % (60 * 24)) / 60;
+    let minute_count = total_minutes % 60;
+    if day_count > 0 {
+        Some(format!("{day_count}d {hour_count}h"))
+    } else if hour_count > 0 {
+        Some(format!("{hour_count}h {minute_count}m"))
+    } else {
+        Some(format!("{minute_count}m"))
+    }
 }
 
 fn infer_pool_name(row: &crate::quota::QuotaRow) -> String {
@@ -329,16 +377,22 @@ pub fn pool_quota_snapshots(quota: &[crate::quota::QuotaRow]) -> Vec<PoolQuotaSn
                     pool_name,
                     pct_5h: None,
                     pct_weekly: None,
+                    reset_5h: None,
+                    reset_weekly: None,
                 });
                 pools.len() - 1
             }
         };
-        let slot = if row.window == "5h" {
-            &mut pools[idx].pct_5h
+        if row.window == "5h" {
+            let slot = &mut pools[idx].pct_5h;
+            *slot = Some(slot.map_or(pct, |existing| existing.min(pct)));
+            pools[idx].reset_5h = pick_earlier_reset(pools[idx].reset_5h.take(), &row.reset_at);
         } else {
-            &mut pools[idx].pct_weekly
-        };
-        *slot = Some(slot.map_or(pct, |existing| existing.min(pct)));
+            let slot = &mut pools[idx].pct_weekly;
+            *slot = Some(slot.map_or(pct, |existing| existing.min(pct)));
+            pools[idx].reset_weekly =
+                pick_earlier_reset(pools[idx].reset_weekly.take(), &row.reset_at);
+        }
     }
     let mut result: Vec<PoolQuotaSnapshot> = pools
         .into_iter()
@@ -352,13 +406,53 @@ pub fn pool_quota_snapshots(quota: &[crate::quota::QuotaRow]) -> Vec<PoolQuotaSn
     result
 }
 
-pub fn format_pool_quota_line(snapshot: &PoolQuotaSnapshot, locale: &str) -> String {
+fn format_window_segment(
+    label: &str,
+    pct: i32,
+    reset_at: Option<&str>,
+    locale: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    if let Some(cd) = reset_at.and_then(|raw| format_reset_countdown_at(raw, now)) {
+        if locale == "en" {
+            format!("{label} {pct}% (Resets in {cd})")
+        } else {
+            format!("{label} {pct}% (Reset sau {cd})")
+        }
+    } else {
+        format!("{label} {pct}%")
+    }
+}
+
+pub fn format_pool_quota_line_at(
+    snapshot: &PoolQuotaSnapshot,
+    locale: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
     let week_label = if locale == "en" { "Week" } else { "Tuần" };
-    match (snapshot.pct_5h, snapshot.pct_weekly) {
-        (Some(p5), Some(pw)) => format!("{}: 5H {p5}% · {week_label} {pw}%", snapshot.pool_name),
-        (Some(p5), None) => format!("{}: 5H {p5}%", snapshot.pool_name),
-        (None, Some(pw)) => format!("{}: {week_label} {pw}%", snapshot.pool_name),
-        (None, None) => snapshot.pool_name.clone(),
+    let mut parts = Vec::with_capacity(2);
+    if let Some(p5) = snapshot.pct_5h {
+        parts.push(format_window_segment(
+            "5H",
+            p5,
+            snapshot.reset_5h.as_deref(),
+            locale,
+            now,
+        ));
+    }
+    if let Some(pw) = snapshot.pct_weekly {
+        parts.push(format_window_segment(
+            week_label,
+            pw,
+            snapshot.reset_weekly.as_deref(),
+            locale,
+            now,
+        ));
+    }
+    if parts.is_empty() {
+        snapshot.pool_name.clone()
+    } else {
+        format!("{}: {}", snapshot.pool_name, parts.join(" · "))
     }
 }
 
@@ -366,18 +460,35 @@ pub fn escape_menu_text(text: &str) -> String {
     text.replace('&', "&&")
 }
 
-pub fn format_tray_tooltip(
+pub fn format_tray_tooltip_at(
     current_email: Option<&str>,
     pools: &[PoolQuotaSnapshot],
     fallback_summary: Option<(&'static str, i32)>,
     locale: &str,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> String {
     if let Some(email) = current_email {
         if !pools.is_empty() {
-            let mut lines = Vec::with_capacity(1 + pools.len());
+            let week_label = if locale == "en" { "Week" } else { "Tuần" };
+            let reset_prefix = if locale == "en" { "Resets in" } else { "Reset sau" };
+            let mut lines = Vec::with_capacity(1 + pools.len() * 3);
             lines.push(format!("Antigravity Switcher — {email}"));
             for pool in pools {
-                lines.push(format_pool_quota_line(pool, locale));
+                lines.push(pool.pool_name.clone());
+                if let Some(p5) = pool.pct_5h {
+                    if let Some(cd) = pool.reset_5h.as_deref().and_then(|r| format_reset_countdown_at(r, now)) {
+                        lines.push(format!("  5H: {p5}% · {reset_prefix} {cd}"));
+                    } else {
+                        lines.push(format!("  5H: {p5}%"));
+                    }
+                }
+                if let Some(pw) = pool.pct_weekly {
+                    if let Some(cd) = pool.reset_weekly.as_deref().and_then(|r| format_reset_countdown_at(r, now)) {
+                        lines.push(format!("  {week_label}: {pw}% · {reset_prefix} {cd}"));
+                    } else {
+                        lines.push(format!("  {week_label}: {pw}%"));
+                    }
+                }
             }
             return lines.join("\n");
         }
@@ -445,6 +556,40 @@ pub fn extract_error_message(raw_error: &str) -> String {
         .unwrap_or_else(|| raw_error.trim().to_string())
 }
 
+pub fn refresh_tooltip(app: &AppHandle) {
+    let Ok(_apply_guard) = tray_apply_lock().lock() else {
+        return;
+    };
+    let state = app.state::<AppState>();
+    let Ok(store) = state.store.lock() else {
+        return;
+    };
+    let locale = store.read_ui_locale();
+    let current_account_id = store.current_account_id().unwrap_or(None);
+    let current_record = current_account_id
+        .as_deref()
+        .and_then(|id| store.read_record(id).ok());
+    let current_warning = current_record.as_ref().and_then(account_warning_status);
+    let current_email = current_record.as_ref().map(|record| record.email.clone());
+    let current_summary = current_record
+        .as_ref()
+        .and_then(|record| quota_summary_from_rows(&record.quota));
+    let current_pools = current_record
+        .as_ref()
+        .map(|record| pool_quota_snapshots(&record.quota))
+        .unwrap_or_default();
+    drop(store);
+    update_tray_status_summary(
+        app,
+        current_warning,
+        current_email.as_deref(),
+        &current_pools,
+        current_summary,
+        &locale,
+        chrono::Utc::now(),
+    );
+}
+
 fn update_tray_status_summary(
     app: &AppHandle,
     warning: Option<WarningReason>,
@@ -452,6 +597,7 @@ fn update_tray_status_summary(
     pools: &[PoolQuotaSnapshot],
     summary: Option<(&'static str, i32)>,
     locale: &str,
+    now: chrono::DateTime<chrono::Utc>,
 ) {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
@@ -462,7 +608,7 @@ fn update_tray_status_summary(
         let _ = tray.set_title(Some(title_text));
     }
     if warning.is_none() {
-        let tooltip = format_tray_tooltip(current_email, pools, summary, locale);
+        let tooltip = format_tray_tooltip_at(current_email, pools, summary, locale, now);
         let _ = tray.set_tooltip(Some(tooltip));
     }
 }
@@ -509,9 +655,9 @@ fn update_tray_icon_state_with_locale(app: &AppHandle, warning: Option<WarningRe
 #[cfg(test)]
 mod tests {
     use super::{
-        escape_menu_text, extract_error_message, format_pool_quota_line, format_tray_tooltip,
-        pool_quota_snapshots, quota_summary_from_rows, tray_account_label, tray_copy,
-        PoolQuotaSnapshot,
+        escape_menu_text, extract_error_message, format_pool_quota_line_at,
+        format_reset_countdown_at, format_tray_tooltip_at, pool_quota_snapshots,
+        quota_summary_from_rows, tray_account_label, tray_copy, PoolQuotaSnapshot,
     };
     use crate::quota::QuotaRow;
 
@@ -592,16 +738,25 @@ mod tests {
                 model_name: "Gemini 4 Neon".into(),
                 window: "5h".into(),
                 percent_remaining: 59,
-                reset_at: String::new(),
+                reset_at: "2026-12-04T09:46:00Z".into(),
                 pool_group: Some("Gemini".into()),
                 is_primary: true,
+                disabled: false,
+            },
+            QuotaRow {
+                model_name: "Gemini 4 Hydrogen".into(),
+                window: "5h".into(),
+                percent_remaining: 59,
+                reset_at: "2026-12-04T10:00:00Z".into(),
+                pool_group: Some("Gemini".into()),
+                is_primary: false,
                 disabled: false,
             },
             QuotaRow {
                 model_name: "Gemini 4 Carbon".into(),
                 window: "weekly".into(),
                 percent_remaining: 88,
-                reset_at: String::new(),
+                reset_at: "2026-12-10T02:00:00Z".into(),
                 pool_group: Some("Gemini".into()),
                 is_primary: true,
                 disabled: false,
@@ -625,45 +780,105 @@ mod tests {
                     pool_name: "Gemini".into(),
                     pct_5h: Some(59),
                     pct_weekly: Some(88),
+                    reset_5h: Some("2026-12-04T09:46:00Z".into()),
+                    reset_weekly: Some("2026-12-10T02:00:00Z".into()),
                 },
                 PoolQuotaSnapshot {
                     pool_name: "Claude & GPT".into(),
                     pct_5h: Some(100),
                     pct_weekly: Some(75),
+                    reset_5h: None,
+                    reset_weekly: None,
                 },
             ]
         );
     }
 
     #[test]
+    fn format_reset_countdown_at_handles_ranges_and_invalid_inputs() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-04T07:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(
+            format_reset_countdown_at("2026-12-10T02:00:00Z", now).as_deref(),
+            Some("5d 19h")
+        );
+        assert_eq!(
+            format_reset_countdown_at("2026-12-04T09:46:00Z", now).as_deref(),
+            Some("2h 46m")
+        );
+        assert_eq!(
+            format_reset_countdown_at("2026-12-04T07:15:00Z", now).as_deref(),
+            Some("15m")
+        );
+        assert_eq!(
+            format_reset_countdown_at("2026-12-04T06:50:00Z", now).as_deref(),
+            Some("0m")
+        );
+        assert_eq!(format_reset_countdown_at("", now), None);
+        assert_eq!(format_reset_countdown_at("1970-01-01T00:00:00Z", now), None);
+        assert_eq!(format_reset_countdown_at("not-a-timestamp", now), None);
+    }
+
+    #[test]
     fn tray_tooltip_and_menu_line_format_both_pools_and_escape_ampersands() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-04T07:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
         let gemini = PoolQuotaSnapshot {
             pool_name: "Gemini".into(),
             pct_5h: Some(59),
             pct_weekly: Some(88),
+            reset_5h: Some("2026-12-04T09:46:00Z".into()),
+            reset_weekly: Some("2026-12-10T02:00:00Z".into()),
         };
         let claude = PoolQuotaSnapshot {
             pool_name: "Claude & GPT".into(),
             pct_5h: Some(100),
             pct_weekly: Some(100),
+            reset_5h: None,
+            reset_weekly: None,
         };
 
-        assert_eq!(format_pool_quota_line(&gemini, "vi"), "Gemini: 5H 59% · Tuần 88%");
-        assert_eq!(format_pool_quota_line(&claude, "en"), "Claude & GPT: 5H 100% · Week 100%");
         assert_eq!(
-            escape_menu_text(&format_pool_quota_line(&claude, "vi")),
+            format_pool_quota_line_at(&gemini, "vi", now),
+            "Gemini: 5H 59% (Reset sau 2h 46m) · Tuần 88% (Reset sau 5d 19h)"
+        );
+        assert_eq!(
+            format_pool_quota_line_at(&gemini, "en", now),
+            "Gemini: 5H 59% (Resets in 2h 46m) · Week 88% (Resets in 5d 19h)"
+        );
+        assert_eq!(
+            format_pool_quota_line_at(&claude, "en", now),
+            "Claude & GPT: 5H 100% · Week 100%"
+        );
+        assert_eq!(
+            escape_menu_text(&format_pool_quota_line_at(&claude, "vi", now)),
             "Claude && GPT: 5H 100% · Tuần 100%"
         );
 
-        let tooltip = format_tray_tooltip(
+        let tooltip_vi = format_tray_tooltip_at(
+            Some("ada@example.com"),
+            &[gemini.clone(), claude.clone()],
+            Some(("5H", 59)),
+            "vi",
+            now,
+        );
+        assert_eq!(
+            tooltip_vi,
+            "Antigravity Switcher — ada@example.com\nGemini\n  5H: 59% · Reset sau 2h 46m\n  Tuần: 88% · Reset sau 5d 19h\nClaude & GPT\n  5H: 100%\n  Tuần: 100%"
+        );
+
+        let tooltip_en = format_tray_tooltip_at(
             Some("ada@example.com"),
             &[gemini, claude],
             Some(("5H", 59)),
-            "vi",
+            "en",
+            now,
         );
         assert_eq!(
-            tooltip,
-            "Antigravity Switcher — ada@example.com\nGemini: 5H 59% · Tuần 88%\nClaude & GPT: 5H 100% · Tuần 100%"
+            tooltip_en,
+            "Antigravity Switcher — ada@example.com\nGemini\n  5H: 59% · Resets in 2h 46m\n  Week: 88% · Resets in 5d 19h\nClaude & GPT\n  5H: 100%\n  Week: 100%"
         );
     }
 }

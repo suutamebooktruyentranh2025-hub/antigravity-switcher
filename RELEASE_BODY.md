@@ -1,22 +1,19 @@
-# Antigravity Switcher v0.1.15
+# Antigravity Switcher v0.1.16
 
-Phiên bản **v0.1.15** đồng bộ hoàn chỉnh chiều cao (`38px`) và giao diện đồng nhất theo theme cho dropdown sắp xếp trên thanh toolbar, tiếp nối các nâng cấp toàn diện từ **v0.1.14**.
+Phiên bản **v0.1.16** đồng bộ hiển thị hạn mức **Gemini 4** & nhóm **Tuần** khớp Antigravity IDE, bổ sung cache Access Token + tự động làm mới khi mở app/Tray (chống trùng request), Telemetry trạng thái thực và chuyển nhanh tài khoản dự phòng khi cạn hạn mức.
 
 ---
 
-## Cải thiện giao diện Toolbar (v0.1.15)
+## Điểm mới nổi bật (v0.1.16)
 
-* **Đồng bộ chiều cao & giao diện Dropdown Sắp xếp:** Gỡ khung `<select>` mặc định của macOS, đồng bộ chiều cao `38px`, bo góc `12px` và icon mũi tên SVG theo màu theme cho toàn bộ control trên toolbar (ô tìm kiếm, `5H/Tuần`, bộ lọc gói, sắp xếp và chuyển dạng lưới/danh sách).
-
-## Tổng hợp nâng cấp chính (từ v0.1.14)
-
-* **UX & Menu Tray thông minh:** Hiển thị `%` hạn mức thấp nhất (`5H`/`W`) trên thanh menu macOS và tooltip, hỗ trợ gắn nhãn & tìm theo nhãn, sắp xếp danh sách, nút **Làm mới hạn mức** ngay trong Tray và thông báo lỗi chi tiết khi chuyển từ Tray thất bại.
-* **Chế độ An toàn (Safe Mode):** Cooldown `60s` + giãn nhịp `1.2s/acc` cho *Làm mới tất cả*, cờ bảo vệ tài khoản chính / Chủ Family, cảnh báo đổi liên tiếp `< 15 phút` và thẻ lưu ý ToS.
-* **Độ ổn định, Phím tắt & Windows:** Đánh thức scheduler tức thì (`Condvar`), tách gọn component UI, Launch at Login, phím tắt (`⌘F`, `⌘,`, `⌘R`, `Esc`) và hoàn thiện nhánh Windows (DPAPI vault, `tasklist`/`taskkill`, `state.vscdb`).
+* **Đồng bộ Gemini 4 & Hạn mức Tuần như Antigravity IDE:** Dùng `antigravity/cli` User-Agent, lọc model nội bộ/ẩn, đọc động phiên bản `agy` từ `~/.gemini/bin/agy.version.json` và cache thông tin phiên bản bằng `OnceLock` để tránh spawn tiến trình lặp lại.
+* **Cache Access Token & Refresh-on-Open an toàn:** Cache Access Token theo vòng đời (`expires_in`) để giảm gọi Google OAuth token endpoint; tự động làm mới tài khoản hiện tại khi mở cửa sổ hoặc mở menu Tray (TTL `60s`, chống spam & chống gọi trùng qua `ActiveRefreshGate`).
+* **Khóa Mutex gọn nhẹ & Làm mới toàn bộ bền bỉ:** Tách Keychain/HTTP I/O ra khỏi `state.store.lock()`, đồng thời `Làm mới tất cả` tiếp tục chạy hết danh sách khi có tài khoản lỗi và hiển thị thông báo tổng hợp từng phần.
+* **Telemetry thực & Chuyển nhanh tài khoản dự phòng:** Hiển thị trạng thái thực của Antigravity IDE (`Đang hoạt động` / `Đã đóng`) và tự động kiểm tra (`Đang tắt` / `Tạm dừng` / `Xm`), thêm đếm ngược reset trên thẻ dự phòng, đồng bộ 4 model ở chế độ danh sách và nút **chuyển nhanh sang tài khoản dự phòng tốt nhất** ngay trong banner cảnh báo `5H ≤ 5%`.
 
 ---
 
 ## 📦 Tải về bản cài đặt (Download Installers)
 
-* **macOS (Apple Silicon M1/M2/M3/M4):** `Antigravity Switcher_0.1.15_aarch64.dmg`
-* **Windows (64-bit):** `Antigravity Switcher_0.1.15_x64-setup.exe`
+* **macOS (Apple Silicon M1/M2/M3/M4):** `Antigravity Switcher_0.1.16_aarch64.dmg`
+* **Windows (64-bit):** `Antigravity Switcher_0.1.16_x64-setup.exe`

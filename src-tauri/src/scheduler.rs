@@ -1,9 +1,43 @@
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::commands::AppState;
 use crate::host::apply_quota_refresh;
 use crate::tray::{account_warning_status, update_tray_icon_state};
+
+#[derive(Clone, Default)]
+pub struct SchedulerWakeup {
+    inner: Arc<(Mutex<u64>, Condvar)>,
+}
+
+impl SchedulerWakeup {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn notify(&self) {
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut generation) = lock.lock() {
+            *generation = generation.wrapping_add(1);
+            cvar.notify_all();
+        }
+    }
+
+    pub fn wait_or_wake(&self, duration: Duration) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let Ok(guard) = lock.lock() else {
+            std::thread::sleep(duration);
+            return false;
+        };
+        let start_gen = *guard;
+        let result = cvar.wait_timeout_while(guard, duration, |gen| *gen == start_gen);
+        match result {
+            Ok((guard, _)) => *guard != start_gen,
+            Err(_) => false,
+        }
+    }
+}
 
 pub fn start_hourly_quota_worker(app: AppHandle) {
     let app_ide_watcher = app.clone();
@@ -15,13 +49,18 @@ pub fn start_hourly_quota_worker(app: AppHandle) {
         }
     });
 
+    let wakeup = app.state::<AppState>().scheduler_wakeup.clone();
     std::thread::spawn(move || {
         // Kiểm tra hạn mức ngay sau khi mở ứng dụng 2 giây để luôn có dữ liệu mới nhất
-        std::thread::sleep(Duration::from_secs(2));
-        check_and_refresh_current_account(&app);
+        if !wakeup.wait_or_wake(Duration::from_secs(2)) {
+            check_and_refresh_current_account(&app);
+        }
 
         loop {
-            std::thread::sleep(auto_check_wait(&app));
+            let woken_early = wakeup.wait_or_wake(auto_check_wait(&app));
+            if woken_early {
+                continue;
+            }
             check_and_refresh_current_account(&app);
         }
     });
@@ -82,19 +121,29 @@ pub fn check_ide_account_change(app: &AppHandle) {
 
 pub fn check_and_refresh_current_account(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let (enabled, current_account_id) = {
-        let Ok(mut store) = state.store.lock() else {
+    let enabled = {
+        let Ok(store) = state.store.lock() else {
             return;
         };
-        let _ = crate::host::align_store_with_live_session(&mut store);
-        let enabled = store.read_auto_check_quota();
-        let current_id = store.current_account_id().unwrap_or(None);
-        (enabled, current_id)
+        store.read_auto_check_quota()
     };
 
     if !enabled {
         return;
     }
+
+    refresh_current_account_now(app);
+}
+
+pub fn refresh_current_account_now(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let current_account_id = {
+        let Ok(mut store) = state.store.lock() else {
+            return;
+        };
+        let _ = crate::host::align_store_with_live_session(&mut store);
+        store.current_account_id().unwrap_or(None)
+    };
 
     let Some(account_id) = current_account_id else {
         return;
@@ -111,5 +160,31 @@ pub fn check_and_refresh_current_account(app: &AppHandle) {
         update_tray_icon_state(app, warning);
         crate::tray::refresh(app);
         let _ = app.emit("accounts-changed", ());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn scheduler_wakeup_interrupts_long_wait_immediately() {
+        let wakeup = SchedulerWakeup::new();
+        let notifier = wakeup.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            notifier.notify();
+        });
+        let started = Instant::now();
+        let woken = wakeup.wait_or_wake(Duration::from_secs(60));
+        assert!(woken);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn scheduler_wakeup_times_out_when_not_notified() {
+        let wakeup = SchedulerWakeup::new();
+        assert!(!wakeup.wait_or_wake(Duration::from_millis(20)));
     }
 }

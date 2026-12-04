@@ -34,6 +34,14 @@ test("english replaces placeholders and known host messages", () => {
   expect(translate("en", "supported_models_title")).toBe("Supported Models");
   expect(translate("vi", "no_active_account")).toBe("Chưa kết nối tài khoản nào");
   expect(translate("en", "no_active_account")).toBe("No active account connected");
+  expect(translate("en", "safe_mode")).toBe("Safe Mode (Anti-Abuse Guard)");
+  expect(translate("vi", "protected_badge")).toBe("Được bảo vệ");
+  expect(
+    localizeHostMessage(
+      "en",
+      "Vừa làm mới toàn bộ xong. Đợi 45s để tránh gửi yêu cầu quá dày.",
+    ),
+  ).toBe("Recently refreshed all accounts. Wait 45s to avoid excessive requests.");
   expect(localizeHostMessage("en", "Máy chưa cài Antigravity IDE.")).toBe("Antigravity IDE is not installed.");
   expect(localizeHostMessage("en", "Không thấy tài khoản sample-pro.")).toBe("Account sample-pro was not found.");
   expect(localizeHostMessage("vi", "Máy chưa cài Antigravity IDE.")).toBe("Máy chưa cài Antigravity IDE.");

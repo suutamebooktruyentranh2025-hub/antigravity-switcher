@@ -3,7 +3,7 @@ export type Locale = "vi" | "en";
 export const LOCALE_STORAGE_KEY = "accounts_locale";
 
 const vi_messages = {
-  search_placeholder: "Tìm email...",
+  search_placeholder: "Tìm email hoặc nhãn...",
   week: "Tuần",
   all: "Tất cả",
   add_account: "Thêm tài khoản",
@@ -145,10 +145,42 @@ const vi_messages = {
   no_active_account: "Chưa kết nối tài khoản nào",
   no_active_account_desc: "Chọn \"Chuyển sang tài khoản này\" ở danh sách bên dưới hoặc bấm \"+ Thêm tài khoản\" bên phải.",
   quota_ready: "Sẵn sàng",
+  sort_by: "Sắp xếp",
+  sort_default: "Mặc định",
+  sort_quota_desc: "Hạn mức cao → thấp",
+  sort_reset_asc: "Reset sớm nhất",
+  edit_account_meta: "Nhãn & Bảo vệ",
+  account_label: "Nhãn tài khoản",
+  account_label_placeholder: "Ví dụ: Cá nhân, Công việc, Family...",
+  account_label_presets: "Gợi ý nhanh",
+  preset_personal: "Cá nhân",
+  preset_work: "Công việc",
+  preset_family: "Family",
+  preset_reserve: "Dự phòng",
+  protected_account: "Bảo vệ tài khoản (Chính / Chủ Family)",
+  protected_account_desc: "Luôn hỏi xác nhận trước khi chuyển khỏi hoặc chuyển sang tài khoản này",
+  protected_badge: "Được bảo vệ",
+  save: "Lưu",
+  safe_mode: "Chế độ An toàn (Chống quét hạn mức)",
+  safe_mode_desc: "Giãn nhịp làm mới toàn bộ (60s), xác nhận tài khoản bảo vệ và cảnh báo khi đổi quá nhanh (< 15 phút)",
+  safe_mode_active: "An toàn: Bật",
+  safe_mode_off: "An toàn: Tắt",
+  confirm_protected_switch_title: "Tài khoản được bảo vệ",
+  confirm_protected_switch_body: "Tài khoản {email} đang bật cờ Bảo vệ (Chính / Chủ Family). Bạn có chắc chắn muốn chuyển tài khoản ngay lúc này?",
+  confirm_rapid_switch_title: "Đổi tài khoản quá nhanh",
+  confirm_rapid_switch_body: "Bạn vừa đổi tài khoản chưa đầy 15 phút trước. Đổi liên tiếp trên cùng một máy có thể tăng rủi ro bị hệ thống anti-abuse gắn cờ.",
+  switch_anyway: "Vẫn chuyển",
+  refresh_all_cooldown: "Vừa làm mới toàn bộ xong. Đợi {seconds}s để tránh gửi yêu cầu quá dày.",
+  launch_at_login: "Khởi động cùng hệ thống",
+  launch_at_login_desc: "Tự động mở Switcher ở khay hệ thống khi đăng nhập vào máy",
+  risk_notice_title: "Lưu ý Điều khoản & Rủi ro tài khoản",
+  risk_notice_body: "Tránh xoay vòng nhiều tài khoản liên tục trên cùng một máy/IP (đặc biệt tài khoản Google chính hoặc Family Manager). Nên bật Chế độ An toàn và giãn chu kỳ tự động kiểm tra.",
+  manage_google_permissions: "Quản lý quyền Google",
+  shortcuts_hint: "Phím tắt: ⌘F Tìm • ⌘, Cài đặt • ⌘R Làm mới • Esc Đóng",
 } as const;
 
 const en_messages: { [Key in keyof typeof vi_messages]: string } = {
-  search_placeholder: "Search email...",
+  search_placeholder: "Search email or label...",
   week: "Week",
   all: "All",
   add_account: "Add account",
@@ -290,6 +322,38 @@ const en_messages: { [Key in keyof typeof vi_messages]: string } = {
   no_active_account: "No active account connected",
   no_active_account_desc: "Choose \"Switch to this account\" below or click \"+ Add account\" on the right.",
   quota_ready: "Ready",
+  sort_by: "Sort",
+  sort_default: "Default order",
+  sort_quota_desc: "Highest quota first",
+  sort_reset_asc: "Earliest reset",
+  edit_account_meta: "Label & Protection",
+  account_label: "Account label",
+  account_label_placeholder: "e.g. Personal, Work, Family...",
+  account_label_presets: "Quick presets",
+  preset_personal: "Personal",
+  preset_work: "Work",
+  preset_family: "Family",
+  preset_reserve: "Reserve",
+  protected_account: "Protect account (Primary / Family Manager)",
+  protected_account_desc: "Always ask confirmation before switching to or away from this account",
+  protected_badge: "Protected",
+  save: "Save",
+  safe_mode: "Safe Mode (Anti-Abuse Guard)",
+  safe_mode_desc: "Pace Refresh All (60s cooldown), confirm protected switches, and warn on rapid switching (< 15 min)",
+  safe_mode_active: "Safe Mode: On",
+  safe_mode_off: "Safe Mode: Off",
+  confirm_protected_switch_title: "Protected account",
+  confirm_protected_switch_body: "{email} is marked as Protected (Primary / Family Manager). Are you sure you want to switch right now?",
+  confirm_rapid_switch_title: "Rapid account switch",
+  confirm_rapid_switch_body: "You switched accounts less than 15 minutes ago. Frequent back-to-back switches on one machine can trigger anti-abuse flags.",
+  switch_anyway: "Switch anyway",
+  refresh_all_cooldown: "Recently refreshed all accounts. Wait {seconds}s to avoid excessive requests.",
+  launch_at_login: "Launch at login",
+  launch_at_login_desc: "Start Switcher quietly in the tray when you sign in",
+  risk_notice_title: "Terms & Account Risk Notice",
+  risk_notice_body: "Avoid cycling many accounts back-to-back on the same machine/IP (especially your primary Google account or Family Manager). Keep Safe Mode enabled.",
+  manage_google_permissions: "Manage Google Permissions",
+  shortcuts_hint: "Shortcuts: ⌘F Search • ⌘, Settings • ⌘R Refresh • Esc Close",
 };
 
 export type MessageKey = keyof typeof vi_messages;
@@ -335,6 +399,10 @@ export function localizeHostMessage(locale: Locale, message: string): string {
   const exact_key = host_message_keys[message];
   if (exact_key) {
     return translate(locale, exact_key);
+  }
+  const cooldownMatch = message.match(/^Vừa làm mới toàn bộ xong\. Đợi (\d+)s để tránh gửi yêu cầu quá dày\.$/);
+  if (cooldownMatch) {
+    return translate(locale, "refresh_all_cooldown", { seconds: cooldownMatch[1] });
   }
   for (const entry of host_prefixes) {
     if (message.startsWith(entry.prefix) && message.endsWith(".")) {

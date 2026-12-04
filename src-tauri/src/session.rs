@@ -207,8 +207,24 @@ pub fn read_jetski_token_file(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
+pub fn ide_state_database_for_os(home_dir: &Path, appdata_dir: Option<&Path>) -> PathBuf {
+    if let Some(appdata) = appdata_dir.filter(|path| !path.as_os_str().is_empty()) {
+        appdata.join("Antigravity IDE/User/globalStorage/state.vscdb")
+    } else {
+        home_dir.join("Library/Application Support/Antigravity IDE/User/globalStorage/state.vscdb")
+    }
+}
+
 pub fn ide_state_database(home_dir: &Path) -> PathBuf {
-    home_dir.join("Library/Application Support/Antigravity IDE/User/globalStorage/state.vscdb")
+    #[cfg(target_os = "windows")]
+    {
+        let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+        ide_state_database_for_os(home_dir, appdata.as_deref())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        ide_state_database_for_os(home_dir, None)
+    }
 }
 
 pub const OAUTH_TOKEN_KEY: &str = "antigravityUnifiedStateSync.oauthToken";
@@ -543,5 +559,19 @@ mod tests {
             Some("new-session")
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ide_state_database_picks_os_profile_path() {
+        let home = PathBuf::from("/Users/test");
+        assert_eq!(
+            ide_state_database_for_os(&home, None),
+            PathBuf::from("/Users/test/Library/Application Support/Antigravity IDE/User/globalStorage/state.vscdb")
+        );
+        let win_appdata = PathBuf::from("C:/Users/test/AppData/Roaming");
+        assert_eq!(
+            ide_state_database_for_os(&home, Some(&win_appdata)),
+            PathBuf::from("C:/Users/test/AppData/Roaming/Antigravity IDE/User/globalStorage/state.vscdb")
+        );
     }
 }

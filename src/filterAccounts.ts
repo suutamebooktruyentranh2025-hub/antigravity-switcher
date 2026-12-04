@@ -1,6 +1,9 @@
 export type QuotaWindow = "5h" | "weekly";
 export type TierFilter = "ALL" | "PRO" | "ULTRA" | "FREE";
+export type SortMode = "default" | "quota_desc" | "reset_asc";
 export type QuotaTone = "success" | "warning" | "error";
+
+export const SWITCH_COOLDOWN_MS = 15 * 60 * 1000;
 export interface QuotaRow {
   model_name: string;
   window: string;
@@ -29,6 +32,8 @@ export interface AccountRecord {
   needs_relogin: boolean;
   last_error: string | null;
   tier_downgraded?: boolean;
+  label?: string | null;
+  protected?: boolean;
 }
 
 export interface TierCounts {
@@ -46,8 +51,22 @@ export function matchesEmail(email: string, search_query: string): boolean {
   return email.toLowerCase().includes(needle);
 }
 
+export function matchesAccount(
+  account: Pick<AccountRecord, "email" | "label">,
+  search_query: string,
+): boolean {
+  const needle = search_query.trim().toLowerCase();
+  if (!needle) {
+    return true;
+  }
+  if (account.email.toLowerCase().includes(needle)) {
+    return true;
+  }
+  return Boolean(account.label && account.label.toLowerCase().includes(needle));
+}
+
 export function countTiers(accounts: AccountRecord[], search_query: string): TierCounts {
-  const matched_accounts = accounts.filter((account) => matchesEmail(account.email, search_query));
+  const matched_accounts = accounts.filter((account) => matchesAccount(account, search_query));
   return {
     all_count: matched_accounts.length,
     pro_count: matched_accounts.filter((account) => account.tier === "PRO").length,
@@ -62,7 +81,7 @@ export function visibleAccounts(
   tier_filter: TierFilter,
 ): AccountRecord[] {
   return accounts.filter((account) => {
-    if (!matchesEmail(account.email, search_query)) {
+    if (!matchesAccount(account, search_query)) {
       return false;
     }
     if (tier_filter === "ALL") {
@@ -70,6 +89,71 @@ export function visibleAccounts(
     }
     return account.tier === tier_filter;
   });
+}
+
+function accountQuotaScore(account: AccountRecord, quota_window: QuotaWindow): number {
+  const rows = rowsForWindow(account, quota_window);
+  if (rows.length === 0) {
+    return -1;
+  }
+  const sum = rows.reduce((total, row) => total + row.percent_remaining, 0);
+  return sum / rows.length;
+}
+
+function earliestResetMs(account: AccountRecord, quota_window: QuotaWindow, now_ms: number): number {
+  const rows = rowsForWindow(account, quota_window);
+  let earliest = Number.POSITIVE_INFINITY;
+  for (const row of rows) {
+    if (!row.reset_at) {
+      continue;
+    }
+    const ms = Date.parse(row.reset_at);
+    if (!Number.isNaN(ms) && ms >= now_ms - 60_000 && ms < earliest) {
+      earliest = ms;
+    }
+  }
+  return earliest;
+}
+
+export function sortAccounts(
+  accounts: AccountRecord[],
+  sort_mode: SortMode,
+  quota_window: QuotaWindow,
+  now_ms: number,
+): AccountRecord[] {
+  if (sort_mode === "default") {
+    return accounts;
+  }
+  const indexed = accounts.map((account, index) => ({ account, index }));
+  indexed.sort((a, b) => {
+    if (sort_mode === "quota_desc") {
+      const diff =
+        accountQuotaScore(b.account, quota_window) - accountQuotaScore(a.account, quota_window);
+      if (diff !== 0) {
+        return diff;
+      }
+      return a.index - b.index;
+    }
+    const resetDiff =
+      earliestResetMs(a.account, quota_window, now_ms) -
+      earliestResetMs(b.account, quota_window, now_ms);
+    if (resetDiff !== 0) {
+      return resetDiff;
+    }
+    return a.index - b.index;
+  });
+  return indexed.map((entry) => entry.account);
+}
+
+export function isRapidSwitch(
+  last_switch_ms: number | null,
+  now_ms: number,
+  safe_mode: boolean,
+): boolean {
+  if (!safe_mode || last_switch_ms === null) {
+    return false;
+  }
+  return now_ms >= last_switch_ms && now_ms - last_switch_ms < SWITCH_COOLDOWN_MS;
 }
 
 export function quotaTone(percent_remaining: number): QuotaTone {

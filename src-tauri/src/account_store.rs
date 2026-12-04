@@ -50,6 +50,21 @@ pub struct AccountRecord {
     pub tier_downgraded: bool,
     #[serde(default)]
     pub token_fingerprint: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub protected: bool,
+}
+
+const MAX_ACCOUNT_LABEL_CHARS: usize = 40;
+
+pub fn normalize_account_label(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let truncated: String = trimmed.chars().take(MAX_ACCOUNT_LABEL_CHARS).collect();
+    Some(truncated.trim().to_string()).filter(|value| !value.is_empty())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -132,6 +147,35 @@ impl<V: TokenVault> AccountStore<V> {
         .map_err(|error| error.to_string())
     }
 
+    pub fn read_safe_mode(&self) -> bool {
+        match fs::read_to_string(self.root_dir.join("safe-mode")) {
+            Ok(value) => value.trim() != "false",
+            Err(_) => true,
+        }
+    }
+
+    pub fn write_safe_mode(&self, enabled: bool) -> Result<(), String> {
+        let value = if enabled { "true" } else { "false" };
+        fs::write(self.root_dir.join("safe-mode"), value).map_err(|error| error.to_string())
+    }
+
+    pub fn update_account_meta(
+        &mut self,
+        account_id: &str,
+        label: Option<&str>,
+        protected: bool,
+    ) -> Result<AccountRecord, String> {
+        let index = self.read_index()?;
+        if !index.ordered_ids.iter().any(|stored_id| stored_id == account_id) {
+            return Err(format!("Không thấy tài khoản {account_id}."));
+        }
+        let mut record = self.read_record(account_id)?;
+        record.label = normalize_account_label(label);
+        record.protected = protected;
+        self.write_record(&record)?;
+        Ok(record)
+    }
+
     pub fn align_current_session(
         &mut self,
         refresh_token: Option<&str>,
@@ -210,6 +254,8 @@ impl<V: TokenVault> AccountStore<V> {
             last_error: None,
             tier_downgraded: false,
             token_fingerprint: token_fingerprint(refresh_token),
+            label: None,
+            protected: false,
         };
         self.write_record(&created)?;
         index.ordered_ids.push(account_id);
@@ -506,6 +552,64 @@ mod tests {
             .align_current_session(Some("unknown-token"), Some("other@example.com"))
             .unwrap();
         assert_eq!(store.current_account_id().unwrap(), None);
+        let _ = fs::remove_dir_all(store.root_dir());
+    }
+
+    #[test]
+    fn account_meta_normalizes_labels_and_deserializes_legacy_records() {
+        assert_eq!(normalize_account_label(None), None);
+        assert_eq!(normalize_account_label(Some("   ")), None);
+        assert_eq!(
+            normalize_account_label(Some("  Công việc  ")),
+            Some("Công việc".to_string())
+        );
+        let long_label = "a".repeat(60);
+        assert_eq!(
+            normalize_account_label(Some(&long_label)).unwrap().chars().count(),
+            40
+        );
+
+        let mut store = temp_store();
+        let created = store.upsert_account("ada@example.com", "rt-1").unwrap();
+        let updated = store
+            .update_account_meta(&created.id, Some("  Cá nhân  "), true)
+            .unwrap();
+        assert_eq!(updated.label.as_deref(), Some("Cá nhân"));
+        assert!(updated.protected);
+
+        let cleared = store
+            .update_account_meta(&created.id, Some("   "), false)
+            .unwrap();
+        assert_eq!(cleared.label, None);
+        assert!(!cleared.protected);
+
+        // Legacy JSON missing label/protected must deserialize cleanly.
+        let legacy_json = serde_json::json!({
+            "id": created.id,
+            "email": "ada@example.com",
+            "tier": "PRO",
+            "quota": [],
+            "quota_refreshed_at": null,
+            "created_at": "2026-10-09T00:00:00Z",
+            "last_used_at": null,
+            "needs_relogin": false,
+            "last_error": null
+        });
+        fs::write(store.record_path(&created.id), legacy_json.to_string()).unwrap();
+        let parsed = store.read_record(&created.id).unwrap();
+        assert_eq!(parsed.label, None);
+        assert!(!parsed.protected);
+        let _ = fs::remove_dir_all(store.root_dir());
+    }
+
+    #[test]
+    fn safe_mode_defaults_to_true_and_persists() {
+        let store = temp_store();
+        assert!(store.read_safe_mode());
+        store.write_safe_mode(false).unwrap();
+        assert!(!store.read_safe_mode());
+        store.write_safe_mode(true).unwrap();
+        assert!(store.read_safe_mode());
         let _ = fs::remove_dir_all(store.root_dir());
     }
 }

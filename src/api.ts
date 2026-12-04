@@ -39,6 +39,8 @@ const sample_accounts: AccountRecord[] = [
     last_used_at: null,
     needs_relogin: false,
     last_error: null,
+    label: "Work",
+    protected: true,
   },
   {
     id: "sample-free",
@@ -50,6 +52,8 @@ const sample_accounts: AccountRecord[] = [
     last_used_at: null,
     needs_relogin: false,
     last_error: null,
+    label: null,
+    protected: false,
   },
 ];
 
@@ -156,6 +160,29 @@ export async function deleteAccount(account_id: string): Promise<void> {
   return invoke("delete_account", { accountId: account_id });
 }
 
+export async function updateAccountMeta(
+  account_id: string,
+  label: string | null,
+  is_protected: boolean,
+): Promise<AccountRecord> {
+  if (!tauriReady()) {
+    const clean = label?.trim() || null;
+    preview_accounts = preview_accounts.map((account) =>
+      account.id === account_id ? { ...account, label: clean, protected: is_protected } : account,
+    );
+    const updated = preview_accounts.find((account) => account.id === account_id);
+    if (!updated) {
+      throw new Error("Không thấy tài khoản.");
+    }
+    return updated;
+  }
+  return invoke<AccountRecord>("update_account_meta", {
+    accountId: account_id,
+    label,
+    protected: is_protected,
+  });
+}
+
 export async function listenAccountsChanged(handler: () => void): Promise<UnlistenFn> {
   if (!tauriReady()) {
     return () => {};
@@ -218,6 +245,47 @@ export async function setAutoCheckInterval(interval_minutes: number): Promise<nu
     return preview_check_interval;
   }
   return invoke<number>("set_auto_check_interval", { intervalMinutes: interval_minutes });
+}
+
+let preview_safe_mode = true;
+let preview_launch_at_login = false;
+
+export async function getSafeMode(): Promise<boolean> {
+  if (!tauriReady()) {
+    return preview_safe_mode;
+  }
+  return invoke<boolean>("get_safe_mode");
+}
+
+export async function setSafeMode(enabled: boolean): Promise<void> {
+  if (!tauriReady()) {
+    preview_safe_mode = enabled;
+    return;
+  }
+  return invoke("set_safe_mode", { enabled });
+}
+
+export async function getLaunchAtLogin(): Promise<boolean> {
+  if (!tauriReady()) {
+    return preview_launch_at_login;
+  }
+  return invoke<boolean>("get_launch_at_login");
+}
+
+export async function setLaunchAtLogin(enabled: boolean): Promise<boolean> {
+  if (!tauriReady()) {
+    preview_launch_at_login = enabled;
+    return preview_launch_at_login;
+  }
+  return invoke<boolean>("set_launch_at_login_enabled", { enabled });
+}
+
+export async function openExternalUrl(url: string): Promise<boolean> {
+  if (!tauriReady()) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return true;
+  }
+  return invoke<boolean>("open_external_url", { url });
 }
 
 export interface UpdateCheckResult {

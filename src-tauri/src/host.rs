@@ -42,10 +42,18 @@ pub fn switch_process_kind(app_installed: bool, ide_installed: bool) -> SwitchPr
 }
 
 fn installed_switch_process() -> SwitchProcessKind {
-    switch_process_kind(
-        Path::new(ANTIGRAVITY_APP_PATH).exists(),
-        Path::new(ANTIGRAVITY_IDE_APP_PATH).exists(),
-    )
+    #[cfg(target_os = "windows")]
+    {
+        let (app_exe, ide_exe) = installed_windows_paths();
+        return switch_process_kind(app_exe.is_some(), ide_exe.is_some());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        switch_process_kind(
+            Path::new(ANTIGRAVITY_APP_PATH).exists(),
+            Path::new(ANTIGRAVITY_IDE_APP_PATH).exists(),
+        )
+    }
 }
 
 pub fn active_product_name() -> &'static str {
@@ -55,6 +63,7 @@ pub fn active_product_name() -> &'static str {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn launch_path(process_kind: SwitchProcessKind) -> &'static str {
     match process_kind {
         SwitchProcessKind::AntigravityApp => ANTIGRAVITY_APP_PATH,
@@ -94,6 +103,7 @@ pub fn processes_to_launch(
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn quit_script(process_kind: SwitchProcessKind) -> String {
     match process_kind {
         SwitchProcessKind::AntigravityApp => {
@@ -116,6 +126,7 @@ pub fn should_strip_launch_env_key(key: &str) -> bool {
         || key.starts_with("AGY_")
 }
 
+#[cfg(not(target_os = "windows"))]
 fn clean_open_command(target: &str) -> Command {
     let mut command = Command::new("open");
     for (key, _) in std::env::vars_os() {
@@ -130,6 +141,7 @@ fn clean_open_command(target: &str) -> Command {
 
 pub struct MacTokenVault;
 
+#[cfg(not(target_os = "windows"))]
 impl TokenVault for MacTokenVault {
     fn save_refresh_token(&mut self, account_id: &str, refresh_token: &str) -> Result<(), String> {
         let _ = security(&[
@@ -182,6 +194,34 @@ impl TokenVault for MacTokenVault {
     }
 }
 
+#[cfg(target_os = "windows")]
+impl TokenVault for MacTokenVault {
+    fn save_refresh_token(&mut self, account_id: &str, refresh_token: &str) -> Result<(), String> {
+        let path = windows_vault_file(account_id)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let protected = windows_dpapi_protect(refresh_token)?;
+        std::fs::write(&path, protected).map_err(|error| error.to_string())
+    }
+
+    fn load_refresh_token(&self, account_id: &str) -> Result<String, String> {
+        let path = windows_vault_file(account_id)?;
+        let Ok(protected) = std::fs::read_to_string(&path) else {
+            return Err("Không có refresh token trong kho Windows.".into());
+        };
+        windows_dpapi_unprotect(protected.trim())
+    }
+
+    fn delete_refresh_token(&mut self, account_id: &str) -> Result<(), String> {
+        let path = windows_vault_file(account_id)?;
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+}
+
 pub struct GoogleRefresher;
 
 impl TokenRefresher for GoogleRefresher {
@@ -202,6 +242,7 @@ impl MacIdeProcess {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 impl IdeProcess for MacIdeProcess {
     fn is_installed(&self) -> bool {
         Path::new(launch_path(installed_switch_process())).exists()
@@ -262,6 +303,71 @@ impl IdeProcess for MacIdeProcess {
     }
 }
 
+#[cfg(target_os = "windows")]
+impl IdeProcess for MacIdeProcess {
+    fn is_installed(&self) -> bool {
+        let (app_exe, ide_exe) = installed_windows_paths();
+        ide_exe.is_some() || app_exe.is_some()
+    }
+
+    fn version_text(&self) -> Option<String> {
+        None
+    }
+
+    fn prefers_sqlite(&self) -> bool {
+        let (app_exe, ide_exe) = installed_windows_paths();
+        ide_exe.is_some() && app_exe.is_none()
+    }
+
+    fn uses_standalone_store(&self) -> bool {
+        let (app_exe, _) = installed_windows_paths();
+        app_exe.is_some()
+    }
+
+    fn is_running(&self) -> bool {
+        windows_process_running("Antigravity IDE.exe") || windows_process_running("Antigravity.exe")
+    }
+
+    fn quit(&self) -> Result<(), String> {
+        for image_name in ["Antigravity IDE.exe", "Antigravity.exe"] {
+            if windows_process_running(image_name) {
+                let _ = Command::new("taskkill")
+                    .args(["/IM", image_name, "/F"])
+                    .output();
+            }
+        }
+        if wait_until(PROCESS_WAIT, || !self.is_running()) {
+            Ok(())
+        } else {
+            Err("Antigravity IDE vẫn đang chạy.".into())
+        }
+    }
+
+    fn launch(&self) -> Result<(), String> {
+        let (app_exe, ide_exe) = installed_windows_paths();
+        let target_exe = ide_exe.or(app_exe).ok_or("Máy chưa cài Antigravity IDE.")?;
+        let mut command = Command::new(&target_exe);
+        for (key, _) in std::env::vars_os() {
+            if should_strip_launch_env_key(&key.to_string_lossy()) {
+                command.env_remove(&key);
+            }
+        }
+        command.env_remove("ELECTRON_RUN_AS_NODE");
+        command.spawn().map_err(|error| error.to_string())?;
+        let image_name = target_exe
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Antigravity IDE.exe");
+        if !wait_until(PROCESS_WAIT, || windows_process_running(image_name)) {
+            return Err("Antigravity IDE không xuất hiện sau khi mở.".into());
+        }
+        if !stays_running(LAUNCH_STABILITY_WAIT, || windows_process_running(image_name)) {
+            return Err("Antigravity IDE đã thoát ngay sau khi mở.".into());
+        }
+        Ok(())
+    }
+}
+
 pub struct MacIdeSession {
     home_dir: PathBuf,
 }
@@ -287,10 +393,22 @@ impl IdeSession for MacIdeSession {
 
     fn read_backup(&self, target: SessionTarget) -> Result<Option<String>, String> {
         match target {
-            SessionTarget::Keychain => read_antigravity_keychain(),
+            SessionTarget::Keychain => {
+                #[cfg(not(target_os = "windows"))]
+                {
+                    read_antigravity_keychain()
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    Ok(None)
+                }
+            }
             SessionTarget::Sqlite => read_sqlite_oauth_token(&ide_state_database(&self.home_dir)),
             SessionTarget::Standalone => {
+                #[cfg(not(target_os = "windows"))]
                 let keychain_value = read_antigravity_keychain()?;
+                #[cfg(target_os = "windows")]
+                let keychain_value: Option<String> = None;
                 let jetski_file = read_jetski_token_file(&jetski_token_path(&self.home_dir))?;
                 Ok(Some(encode_standalone_backup(
                     keychain_value.as_deref(),
@@ -302,9 +420,20 @@ impl IdeSession for MacIdeSession {
 
     fn write_session(&self, target: SessionTarget, fresh_session: &FreshSession) -> Result<(), String> {
         match target {
-            SessionTarget::Keychain => write_antigravity_keychain(fresh_session),
+            SessionTarget::Keychain => {
+                #[cfg(not(target_os = "windows"))]
+                {
+                    write_antigravity_keychain(fresh_session)
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = fresh_session;
+                    Ok(())
+                }
+            }
             SessionTarget::Sqlite => write_ide_sqlite(&self.home_dir, fresh_session),
             SessionTarget::Standalone => {
+                #[cfg(not(target_os = "windows"))]
                 write_antigravity_keychain(fresh_session)?;
                 let token_path = jetski_token_path(&self.home_dir);
                 let token_file = encode_jetski_token_file(
@@ -320,7 +449,17 @@ impl IdeSession for MacIdeSession {
 
     fn restore_backup(&self, target: SessionTarget, backup_value: Option<&str>) -> Result<(), String> {
         match target {
-            SessionTarget::Keychain => restore_antigravity_keychain(backup_value),
+            SessionTarget::Keychain => {
+                #[cfg(not(target_os = "windows"))]
+                {
+                    restore_antigravity_keychain(backup_value)
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = backup_value;
+                    Ok(())
+                }
+            }
             SessionTarget::Sqlite => {
                 let path = ide_state_database(&self.home_dir);
                 if !path.is_file() {
@@ -335,7 +474,10 @@ impl IdeSession for MacIdeSession {
                 let (keychain_value, jetski_file) = backup_value
                     .map(decode_standalone_backup)
                     .unwrap_or((None, None));
+                #[cfg(not(target_os = "windows"))]
                 restore_antigravity_keychain(keychain_value.as_deref())?;
+                #[cfg(target_os = "windows")]
+                let _ = keychain_value;
                 restore_jetski_file(&jetski_token_path(&self.home_dir), jetski_file.as_deref())
             }
         }
@@ -343,7 +485,135 @@ impl IdeSession for MacIdeSession {
 }
 
 pub fn app_support_dir() -> PathBuf {
-    home_dir().join("Library/Application Support/Antigravity Switcher")
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("AppData/Roaming"))
+            .join("Antigravity Switcher")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        home_dir().join("Library/Application Support/Antigravity Switcher")
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn macos_launch_agent_plist(executable_path: &str) -> String {
+    let escaped = executable_path
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+\t<key>Label</key>\n\
+\t<string>local.antigravity.switcher</string>\n\
+\t<key>ProgramArguments</key>\n\
+\t<array>\n\
+\t\t<string>{escaped}</string>\n\
+\t</array>\n\
+\t<key>RunAtLoad</key>\n\
+\t<true/>\n\
+</dict>\n\
+</plist>\n"
+    )
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn windows_install_candidates(
+    local_appdata: Option<&Path>,
+    program_files: Option<&Path>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut app_candidates = Vec::new();
+    let mut ide_candidates = Vec::new();
+    if let Some(local) = local_appdata.filter(|p| !p.as_os_str().is_empty()) {
+        app_candidates.push(local.join("Programs/Antigravity/Antigravity.exe"));
+        ide_candidates.push(local.join("Programs/Antigravity IDE/Antigravity IDE.exe"));
+    }
+    if let Some(pf) = program_files.filter(|p| !p.as_os_str().is_empty()) {
+        app_candidates.push(pf.join("Antigravity/Antigravity.exe"));
+        ide_candidates.push(pf.join("Antigravity IDE/Antigravity IDE.exe"));
+    }
+    (app_candidates, ide_candidates)
+}
+
+#[cfg(target_os = "macos")]
+pub fn launch_at_login_enabled() -> bool {
+    home_dir()
+        .join("Library/LaunchAgents/local.antigravity.switcher.plist")
+        .is_file()
+}
+
+#[cfg(target_os = "macos")]
+pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
+    let plist_path = home_dir().join("Library/LaunchAgents/local.antigravity.switcher.plist");
+    if enabled {
+        if let Some(parent) = plist_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let bundle_exec = Path::new("/Applications/Antigravity Switcher.app/Contents/MacOS/antigravity-switcher");
+        let executable = if bundle_exec.is_file() {
+            bundle_exec.to_path_buf()
+        } else {
+            std::env::current_exe().map_err(|error| error.to_string())?
+        };
+        let plist = macos_launch_agent_plist(&executable.to_string_lossy());
+        std::fs::write(&plist_path, plist).map_err(|error| error.to_string())
+    } else if plist_path.is_file() {
+        std::fs::remove_file(&plist_path).map_err(|error| error.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn launch_at_login_enabled() -> bool {
+    Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "Antigravity Switcher",
+        ])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
+    let run_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    if enabled {
+        let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+        let quoted = format!("\"{}\"", exe.to_string_lossy());
+        let status = Command::new("reg")
+            .args(["add", run_key, "/v", "Antigravity Switcher", "/t", "REG_SZ", "/d", &quoted, "/f"])
+            .status()
+            .map_err(|error| error.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("Không cấu hình được khởi động cùng Windows.".into())
+        }
+    } else {
+        let _ = Command::new("reg")
+            .args(["delete", run_key, "/v", "Antigravity Switcher", "/f"])
+            .output();
+        Ok(())
+    }
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+pub fn launch_at_login_enabled() -> bool {
+    false
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+pub fn set_launch_at_login(_enabled: bool) -> Result<(), String> {
+    Err("Hệ điều hành này chưa hỗ trợ tự động khởi động.".into())
 }
 
 pub fn executable_belongs_to_ide(command_line: &str) -> bool {
@@ -359,19 +629,30 @@ pub fn browser_launch_args(url: &str) -> Vec<String> {
 }
 
 pub fn open_browser(url: &str) -> bool {
-    let chrome_opened = Command::new("open")
-        .args(browser_launch_args(url))
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false);
-    if chrome_opened {
-        return true;
+    #[cfg(target_os = "windows")]
+    {
+        return Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
     }
-    Command::new("open")
-        .arg(url)
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    #[cfg(not(target_os = "windows"))]
+    {
+        let chrome_opened = Command::new("open")
+            .args(browser_launch_args(url))
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if chrome_opened {
+            return true;
+        }
+        Command::new("open")
+            .arg(url)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
 }
 
 pub fn refresh_access_session(refresh_token: &str) -> Result<FreshSession, RefreshFailure> {
@@ -469,9 +750,15 @@ pub fn fetch_quota_snapshot(access_token: &str) -> Result<(Vec<QuotaRow>, Option
     Ok((quota_rows, tier))
 }
 
+#[cfg(not(target_os = "windows"))]
 fn active_client_version() -> String {
     read_bundle_version(launch_path(installed_switch_process()))
         .unwrap_or_else(|| ANTIGRAVITY_CLIENT_VERSION.to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn active_client_version() -> String {
+    ANTIGRAVITY_CLIENT_VERSION.to_string()
 }
 
 fn post_cloud_code_json(
@@ -634,6 +921,7 @@ fn parse_token_body(body_text: &str, previous_refresh_token: &str) -> Result<Fre
     })
 }
 
+#[cfg(not(target_os = "windows"))]
 fn write_antigravity_keychain(fresh_session: &FreshSession) -> Result<(), String> {
     let secret = encode_keychain_value(
         &fresh_session.access_token,
@@ -648,6 +936,7 @@ fn write_antigravity_keychain(fresh_session: &FreshSession) -> Result<(), String
     command_ok(&output, "Không ghi được phiên vào Keychain của Antigravity.")
 }
 
+#[cfg(not(target_os = "windows"))]
 fn read_antigravity_keychain() -> Result<Option<String>, String> {
     let output = security(&["find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"])?;
     if !output.status.success() {
@@ -661,6 +950,7 @@ fn read_antigravity_keychain() -> Result<Option<String>, String> {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn restore_antigravity_keychain(backup_value: Option<&str>) -> Result<(), String> {
     let _ = security(&["delete-generic-password", "-s", "gemini", "-a", "antigravity"]);
     let Some(backup_value) = backup_value else {
@@ -671,6 +961,87 @@ fn restore_antigravity_keychain(backup_value: Option<&str>) -> Result<(), String
     command_ok(&output, "Không khôi phục được phiên cũ.")
 }
 
+#[cfg(target_os = "windows")]
+fn installed_windows_paths() -> (Option<PathBuf>, Option<PathBuf>) {
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    let (app_candidates, ide_candidates) = windows_install_candidates(local.as_deref(), pf.as_deref());
+    (
+        app_candidates.into_iter().find(|path| path.is_file()),
+        ide_candidates.into_iter().find(|path| path.is_file()),
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn windows_process_running(image_name: &str) -> bool {
+    let filter = format!("IMAGENAME eq {image_name}");
+    let Ok(output) = Command::new("tasklist")
+        .args(["/FI", &filter, "/NH"])
+        .output()
+    else {
+        return false;
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .to_ascii_lowercase()
+        .contains(&image_name.to_ascii_lowercase())
+}
+
+#[cfg(target_os = "windows")]
+fn windows_vault_file(account_id: &str) -> Result<PathBuf, String> {
+    if account_id.is_empty()
+        || !account_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return Err("ID tài khoản không hợp lệ.".into());
+    }
+    Ok(app_support_dir().join("vault").join(format!("{account_id}.dpapi")))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_dpapi_protect(plain: &str) -> Result<String, String> {
+    run_powershell_stdin(
+        plain,
+        "Add-Type -AssemblyName System.Security; \
+         $raw = [Console]::In.ReadToEnd(); \
+         $bytes = [Text.Encoding]::UTF8.GetBytes($raw); \
+         $enc = [Security.Cryptography.ProtectedData]::Protect($bytes, $null, 'CurrentUser'); \
+         [Convert]::ToBase64String($enc)",
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn windows_dpapi_unprotect(cipher_b64: &str) -> Result<String, String> {
+    run_powershell_stdin(
+        cipher_b64,
+        "Add-Type -AssemblyName System.Security; \
+         $raw = ([Console]::In.ReadToEnd()).Trim(); \
+         $enc = [Convert]::FromBase64String($raw); \
+         $bytes = [Security.Cryptography.ProtectedData]::Unprotect($enc, $null, 'CurrentUser'); \
+         [Text.Encoding]::UTF8.GetString($bytes)",
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn run_powershell_stdin(input: &str, script: &str) -> Result<String, String> {
+    let mut child = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input.as_bytes()).map_err(|error| error.to_string())?;
+    }
+    let output = child.wait_with_output().map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
 fn process_command_matches(matcher: impl Fn(&str) -> bool) -> bool {
     let output = Command::new("ps").args(["-ax", "-o", "command="]).output();
     match output {
@@ -679,14 +1050,17 @@ fn process_command_matches(matcher: impl Fn(&str) -> bool) -> bool {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn ide_process_is_running() -> bool {
     process_command_matches(executable_belongs_to_ide)
 }
 
+#[cfg(not(target_os = "windows"))]
 fn antigravity_app_is_running() -> bool {
     process_command_matches(executable_belongs_to_antigravity_app)
 }
 
+#[cfg(not(target_os = "windows"))]
 fn process_is_running(process_kind: SwitchProcessKind) -> bool {
     match process_kind {
         SwitchProcessKind::AntigravityApp => antigravity_app_is_running(),
@@ -694,6 +1068,7 @@ fn process_is_running(process_kind: SwitchProcessKind) -> bool {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn running_quit_targets() -> Vec<SwitchProcessKind> {
     processes_to_quit(
         installed_switch_process(),
@@ -702,6 +1077,7 @@ fn running_quit_targets() -> Vec<SwitchProcessKind> {
     )
 }
 
+#[cfg(not(target_os = "windows"))]
 fn quit_target_label(quit_targets: &[SwitchProcessKind]) -> String {
     quit_targets
         .iter()
@@ -713,6 +1089,7 @@ fn quit_target_label(quit_targets: &[SwitchProcessKind]) -> String {
         .join(" và ")
 }
 
+#[cfg(not(target_os = "windows"))]
 fn read_bundle_version(app_path: &str) -> Option<String> {
     let output = Command::new("defaults")
         .args([
@@ -756,6 +1133,22 @@ fn restore_jetski_file(path: &Path, backup_value: Option<&str>) -> Result<(), St
 }
 
 pub fn logged_in_session() -> Option<(String, Option<String>)> {
+    #[cfg(target_os = "windows")]
+    {
+        let jetski_file = read_jetski_token_file(&jetski_token_path(&home_dir()))
+            .ok()
+            .flatten();
+        if let Some(refresh_token) = refresh_token_from_live_stores(None, jetski_file.as_deref()) {
+            let email = email_from_live_stores(None, jetski_file.as_deref());
+            return Some((refresh_token, email));
+        }
+        let encoded = read_sqlite_oauth_token(&ide_state_database(&home_dir()))
+            .ok()
+            .flatten()?;
+        let refresh_token = crate::session::refresh_token_from_oauth_value(&encoded)?;
+        return Some((refresh_token, None));
+    }
+    #[cfg(not(target_os = "windows"))]
     match installed_switch_process() {
         SwitchProcessKind::AntigravityApp => {
             let keychain_value = read_antigravity_keychain().ok().flatten();
@@ -849,6 +1242,7 @@ fn http_client() -> Result<reqwest::blocking::Client, String> {
         .map_err(|error| error.to_string())
 }
 
+#[cfg(not(target_os = "windows"))]
 fn security(args: &[&str]) -> Result<std::process::Output, String> {
     Command::new("security")
         .args(args)
@@ -857,6 +1251,7 @@ fn security(args: &[&str]) -> Result<std::process::Output, String> {
 }
 
 /// The secret stays on stdin. `security -w` would put it in the process list.
+#[cfg(not(target_os = "windows"))]
 fn security_stdin(script: &str) -> Result<std::process::Output, String> {
     let mut child = Command::new("security")
         .arg("-i")
@@ -877,6 +1272,7 @@ fn security_stdin(script: &str) -> Result<std::process::Output, String> {
     child.wait_with_output().map_err(|error| error.to_string())
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn add_generic_password_script(
     service: &str,
     account: &str,
@@ -898,6 +1294,7 @@ fn add_generic_password_script(
     Ok(command)
 }
 
+#[cfg(not(target_os = "windows"))]
 fn command_ok(output: &std::process::Output, fallback: &str) -> Result<(), String> {
     if output.status.success() {
         Ok(())
@@ -911,6 +1308,7 @@ fn command_ok(output: &std::process::Output, fallback: &str) -> Result<(), Strin
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn stderr_says_missing(output: &std::process::Output) -> bool {
     let detail = String::from_utf8_lossy(&output.stderr).to_lowercase();
     detail.contains("could not be found") || detail.contains("item not found")
@@ -1054,5 +1452,26 @@ mod tests {
             "add-generic-password -s antigravity-switcher -a account-1 -w secret+/=test -U"
         );
         assert!(add_generic_password_script("svc", "acct", "has space", &[]).is_err());
+    }
+
+    #[test]
+    fn macos_launch_agent_plist_escapes_path_and_sets_run_at_load() {
+        let plist = macos_launch_agent_plist("/Applications/Antigravity & Switcher.app/MacOS/app");
+        assert!(plist.contains("<string>local.antigravity.switcher</string>"));
+        assert!(plist.contains("/Applications/Antigravity &amp; Switcher.app/MacOS/app"));
+        assert!(plist.contains("<key>RunAtLoad</key>"));
+        assert!(plist.contains("<true/>"));
+    }
+
+    #[test]
+    fn windows_install_candidates_cover_local_and_program_files() {
+        let (apps, ides) = windows_install_candidates(
+            Some(Path::new("C:/Users/ada/AppData/Local")),
+            Some(Path::new("C:/Program Files")),
+        );
+        assert_eq!(apps.len(), 2);
+        assert_eq!(ides.len(), 2);
+        assert!(ides[0].ends_with("Programs/Antigravity IDE/Antigravity IDE.exe"));
+        assert!(ides[1].ends_with("Antigravity IDE/Antigravity IDE.exe"));
     }
 }

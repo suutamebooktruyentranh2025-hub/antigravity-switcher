@@ -4,10 +4,13 @@ import {
   formatResetCountdown,
   groupQuotaByPool,
   isAccountCritical,
+  isRapidSwitch,
   lockedModelsForAccount,
   primaryRowsForWindow,
   quotaTone,
   rowsForWindow,
+  sortAccounts,
+  SWITCH_COOLDOWN_MS,
   visibleAccounts,
   type AccountRecord,
 } from "./filterAccounts";
@@ -166,5 +169,53 @@ describe("account filters", () => {
     expect(grouped[0].rows.map((r) => r.model_name)).toEqual(["Gemini 4 Hydrogen", "Gemini 3.8 Flash"]);
     expect(grouped[1].pool_name).toBe("Claude & GPT");
     expect(grouped[1].rows).toHaveLength(3);
+  });
+
+  it("matches search queries against account labels as well as emails", () => {
+    const labeled: AccountRecord[] = [
+      { ...accounts[0], label: "Công việc" },
+      { ...accounts[1], label: "Family Backup" },
+    ];
+    expect(countTiers(labeled, "công việc").all_count).toBe(1);
+    expect(visibleAccounts(labeled, "family", "ALL").map((a) => a.id)).toEqual(["2"]);
+  });
+
+  it("sorts accounts by remaining quota descending or earliest reset time ascending", () => {
+    const now_ms = Date.parse("2026-10-09T12:00:00Z");
+    const sortable: AccountRecord[] = [
+      {
+        ...accounts[0],
+        id: "low",
+        quota: [{ model_name: "Flash", window: "5h", percent_remaining: 20, reset_at: "2026-10-09T13:00:00Z" }],
+      },
+      {
+        ...accounts[1],
+        id: "empty",
+        quota: [],
+      },
+      {
+        ...accounts[2],
+        id: "high",
+        quota: [{ model_name: "Flash", window: "5h", percent_remaining: 95, reset_at: "2026-10-09T17:00:00Z" }],
+      },
+    ];
+    expect(sortAccounts(sortable, "quota_desc", "5h", now_ms).map((a) => a.id)).toEqual([
+      "high",
+      "low",
+      "empty",
+    ]);
+    expect(sortAccounts(sortable, "reset_asc", "5h", now_ms).map((a) => a.id)).toEqual([
+      "low",
+      "high",
+      "empty",
+    ]);
+  });
+
+  it("detects rapid consecutive switches only when safe mode is enabled", () => {
+    const base = 1_700_000_000_000;
+    expect(isRapidSwitch(null, base, true)).toBe(false);
+    expect(isRapidSwitch(base - 60_000, base, true)).toBe(true);
+    expect(isRapidSwitch(base - 60_000, base, false)).toBe(false);
+    expect(isRapidSwitch(base - SWITCH_COOLDOWN_MS - 1, base, true)).toBe(false);
   });
 });

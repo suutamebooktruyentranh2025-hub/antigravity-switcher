@@ -232,6 +232,8 @@ mod tests {
             last_error: None,
             tier_downgraded: false,
             token_fingerprint: String::new(),
+            label: None,
+            protected: false,
         }
     }
 }

@@ -10,8 +10,9 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::account_store::{AccountRecord, AccountStore};
 use crate::host::{
     active_product_name, align_store_with_live_session, app_support_dir, apply_quota_refresh,
-    exchange_auth_code, fetch_quota_snapshot, fetch_user_email, open_browser, GoogleRefresher,
-    MacIdeProcess, MacIdeSession, MacTokenVault,
+    exchange_auth_code, fetch_quota_snapshot, fetch_user_email, launch_at_login_enabled,
+    open_browser, set_launch_at_login, GoogleRefresher, MacIdeProcess, MacIdeSession,
+    MacTokenVault,
 };
 use crate::oauth::{build_auth_url, callback_page, oauth_client_from_env, parse_callback_request, OAUTH_WAIT_SECONDS};
 use crate::switcher::{switch_to_account, IdeProcess, SwitchError, SwitchGuard};
@@ -26,6 +27,8 @@ pub struct AppState {
     pub store: Mutex<AccountStore<MacTokenVault>>,
     pub pending_oauth: Mutex<Option<PendingOAuth>>,
     pub switch_in_progress: AtomicBool,
+    pub scheduler_wakeup: crate::scheduler::SchedulerWakeup,
+    pub last_refresh_all: Mutex<Option<Instant>>,
 }
 
 impl AppState {
@@ -34,7 +37,29 @@ impl AppState {
             store: Mutex::new(AccountStore::open(app_support_dir(), MacTokenVault)?),
             pending_oauth: Mutex::new(None),
             switch_in_progress: AtomicBool::new(false),
+            scheduler_wakeup: crate::scheduler::SchedulerWakeup::new(),
+            last_refresh_all: Mutex::new(None),
         })
+    }
+}
+
+const REFRESH_ALL_COOLDOWN: Duration = Duration::from_secs(60);
+const SAFE_MODE_REFRESH_DELAY: Duration = Duration::from_millis(1200);
+
+pub fn refresh_all_cooldown_remaining(
+    last_refresh: Option<Instant>,
+    now: Instant,
+    safe_mode: bool,
+    cooldown: Duration,
+) -> Option<u64> {
+    if !safe_mode {
+        return None;
+    }
+    let elapsed = now.saturating_duration_since(last_refresh?);
+    if elapsed < cooldown {
+        Some((cooldown - elapsed).as_secs().max(1))
+    } else {
+        None
     }
 }
 
@@ -150,13 +175,49 @@ pub fn refresh_account(app: AppHandle, account_id: String, state: State<'_, AppS
 
 #[tauri::command(async)]
 pub fn refresh_all_accounts(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<AccountRecord>, String> {
-    let account_ids = {
+    let (account_ids, safe_mode) = {
         let store = state.store.lock().map_err(|error| error.to_string())?;
-        store.list_accounts()?.into_iter().map(|record| record.id).collect::<Vec<_>>()
+        let ids = store.list_accounts()?.into_iter().map(|record| record.id).collect::<Vec<_>>();
+        (ids, store.read_safe_mode())
     };
+    if !account_ids.is_empty() {
+        let last_guard = state.last_refresh_all.lock().map_err(|error| error.to_string())?;
+        if let Some(remaining_secs) = refresh_all_cooldown_remaining(
+            *last_guard,
+            Instant::now(),
+            safe_mode,
+            REFRESH_ALL_COOLDOWN,
+        ) {
+            return Err(error_json(
+                "cooldown",
+                &format!(
+                    "Vừa làm mới toàn bộ xong. Đợi {remaining_secs}s để tránh gửi yêu cầu quá dày."
+                ),
+            ));
+        }
+    }
     let mut records = Vec::new();
-    for account_id in account_ids {
-        records.push(apply_quota_refresh(&state.store, &account_id)?);
+    for (idx, account_id) in account_ids.iter().enumerate() {
+        if safe_mode && idx > 0 {
+            std::thread::sleep(SAFE_MODE_REFRESH_DELAY);
+        }
+        match apply_quota_refresh(&state.store, account_id) {
+            Ok(record) => records.push(record),
+            Err(error) => {
+                if !records.is_empty() {
+                    if let Ok(mut last_guard) = state.last_refresh_all.lock() {
+                        *last_guard = Some(Instant::now());
+                    }
+                }
+                crate::tray::refresh(&app);
+                return Err(error);
+            }
+        }
+    }
+    if !records.is_empty() {
+        if let Ok(mut last_guard) = state.last_refresh_all.lock() {
+            *last_guard = Some(Instant::now());
+        }
     }
     crate::tray::refresh(&app);
     Ok(records)
@@ -275,14 +336,70 @@ pub fn get_auto_check_interval(state: State<'_, AppState>) -> Result<u64, String
     Ok(store.read_auto_check_interval_minutes())
 }
 
+#[tauri::command(async)]
+pub fn update_account_meta(
+    app: AppHandle,
+    account_id: String,
+    label: Option<String>,
+    protected: bool,
+    state: State<'_, AppState>,
+) -> Result<AccountRecord, String> {
+    let record = {
+        let mut store = state.store.lock().map_err(|error| error.to_string())?;
+        store.update_account_meta(&account_id, label.as_deref(), protected)?
+    };
+    crate::tray::refresh(&app);
+    Ok(record)
+}
+
+#[tauri::command]
+pub fn get_safe_mode(state: State<'_, AppState>) -> Result<bool, String> {
+    let store = state.store.lock().map_err(|error| error.to_string())?;
+    Ok(store.read_safe_mode())
+}
+
+#[tauri::command]
+pub fn set_safe_mode(enabled: bool, state: State<'_, AppState>) -> Result<(), String> {
+    let store = state.store.lock().map_err(|error| error.to_string())?;
+    store.write_safe_mode(enabled)
+}
+
+#[tauri::command]
+pub fn get_launch_at_login() -> bool {
+    launch_at_login_enabled()
+}
+
+#[tauri::command]
+pub fn set_launch_at_login_enabled(enabled: bool) -> Result<bool, String> {
+    set_launch_at_login(enabled)?;
+    Ok(launch_at_login_enabled())
+}
+
+pub fn is_allowed_external_url(url: &str) -> bool {
+    url.starts_with("https://myaccount.google.com/")
+        || url.starts_with("https://github.com/")
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<bool, String> {
+    if !is_allowed_external_url(&url) {
+        return Err("Liên kết ngoài không được hỗ trợ.".into());
+    }
+    Ok(open_browser(&url))
+}
+
 #[tauri::command]
 pub fn set_auto_check_interval(
     interval_minutes: u64,
     state: State<'_, AppState>,
 ) -> Result<u64, String> {
-    let store = state.store.lock().map_err(|error| error.to_string())?;
-    store.write_auto_check_interval_minutes(interval_minutes)?;
-    Ok(store.read_auto_check_interval_minutes())
+    let saved = {
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        store.write_auto_check_interval_minutes(interval_minutes)?;
+        store.read_auto_check_interval_minutes()
+    };
+    state.scheduler_wakeup.notify();
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -291,6 +408,7 @@ pub fn set_auto_check_quota(app: AppHandle, enabled: bool, state: State<'_, AppS
         let store = state.store.lock().map_err(|error| error.to_string())?;
         store.write_auto_check_quota(enabled)?;
     }
+    state.scheduler_wakeup.notify();
     if enabled {
         let app_handle = app.clone();
         std::thread::spawn(move || {
@@ -373,4 +491,37 @@ fn switch_error_json(error: SwitchError) -> String {
 
 fn error_json(code: &str, message: &str) -> String {
     serde_json::json!({ "code": code, "message": message }).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_all_cooldown_only_enforces_in_safe_mode() {
+        let start = Instant::now();
+        let within = start + Duration::from_secs(15);
+        let expired = start + Duration::from_secs(65);
+        assert_eq!(
+            refresh_all_cooldown_remaining(Some(start), within, true, Duration::from_secs(60)),
+            Some(45)
+        );
+        assert_eq!(
+            refresh_all_cooldown_remaining(Some(start), expired, true, Duration::from_secs(60)),
+            None
+        );
+        assert_eq!(
+            refresh_all_cooldown_remaining(Some(start), within, false, Duration::from_secs(60)),
+            None
+        );
+    }
+
+    #[test]
+    fn allowed_external_urls_restrict_to_trusted_https_domains() {
+        assert!(is_allowed_external_url("https://myaccount.google.com/permissions"));
+        assert!(is_allowed_external_url("https://github.com/suutamebook/antigravity-switcher"));
+        assert!(!is_allowed_external_url("http://myaccount.google.com/permissions"));
+        assert!(!is_allowed_external_url("file:///etc/passwd"));
+        assert!(!is_allowed_external_url("javascript:alert(1)"));
+    }
 }

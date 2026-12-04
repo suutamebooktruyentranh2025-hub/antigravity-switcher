@@ -1,19 +1,19 @@
-# Antigravity Switcher v0.1.16
+# Antigravity Switcher v0.1.17
 
-Phiên bản **v0.1.16** đồng bộ hiển thị hạn mức **Gemini 4** & nhóm **Tuần** khớp Antigravity IDE, bổ sung cache Access Token + tự động làm mới khi mở app/Tray (chống trùng request), Telemetry trạng thái thực và chuyển nhanh tài khoản dự phòng khi cạn hạn mức.
+Phiên bản **v0.1.17** bổ sung đếm ngược **Reset sau / Resets in** trực quan (theo chuẩn Antigravity IDE) trên cả Menu Bar Tray, đồng hồ Hero và thẻ tài khoản dự phòng.
 
 ---
 
-## Điểm mới nổi bật (v0.1.16)
+## Điểm mới nổi bật (v0.1.17)
 
-* **Đồng bộ Gemini 4 & Hạn mức Tuần như Antigravity IDE:** Dùng `antigravity/cli` User-Agent, lọc model nội bộ/ẩn, đọc động phiên bản `agy` từ `~/.gemini/bin/agy.version.json` và cache thông tin phiên bản bằng `OnceLock` để tránh spawn tiến trình lặp lại.
-* **Cache Access Token & Refresh-on-Open an toàn:** Cache Access Token theo vòng đời (`expires_in`) để giảm gọi Google OAuth token endpoint; tự động làm mới tài khoản hiện tại khi mở cửa sổ hoặc mở menu Tray (TTL `60s`, chống spam & chống gọi trùng qua `ActiveRefreshGate`).
-* **Khóa Mutex gọn nhẹ & Làm mới toàn bộ bền bỉ:** Tách Keychain/HTTP I/O ra khỏi `state.store.lock()`, đồng thời `Làm mới tất cả` tiếp tục chạy hết danh sách khi có tài khoản lỗi và hiển thị thông báo tổng hợp từng phần.
-* **Telemetry thực & Chuyển nhanh tài khoản dự phòng:** Hiển thị trạng thái thực của Antigravity IDE (`Đang hoạt động` / `Đã đóng`) và tự động kiểm tra (`Đang tắt` / `Tạm dừng` / `Xm`), thêm đếm ngược reset trên thẻ dự phòng, đồng bộ 4 model ở chế độ danh sách và nút **chuyển nhanh sang tài khoản dự phòng tốt nhất** ngay trong banner cảnh báo `5H ≤ 5%`.
+* **Đếm ngược Reset trên Menu Bar Tray:** Khi hover icon Tray hoặc mở menu Tray, hiển thị thời gian hồi hạn mức (`Reset sau 2h 46m`, `Reset sau 5d 19h` / `Resets in ...`) cho từng nhóm `Gemini` và `Claude & GPT` (cả khung `5H` lẫn `Tuần`), tự động cập nhật tooltip mỗi phút mà không gọi API.
+* **Hiển thị rõ trên Hero & Thẻ dự phòng:**
+  * Đồng hồ tròn `CircularGauge` ở khu vực tài khoản hiện tại hiển thị `Reset sau ...` / `Resets in ...`.
+  * Chế độ Lưới hiển thị dòng `Reset sau ...` gọn dưới thanh tiến trình từng model; chế độ Danh sách hiển thị `· 2h 46m` ngay trong chip hạn mức kèm tooltip chi tiết.
 
 ---
 
 ## 📦 Tải về bản cài đặt (Download Installers)
 
-* **macOS (Apple Silicon M1/M2/M3/M4):** `Antigravity Switcher_0.1.16_aarch64.dmg`
-* **Windows (64-bit):** `Antigravity Switcher_0.1.16_x64-setup.exe`
+* **macOS (Apple Silicon M1/M2/M3/M4):** `Antigravity Switcher_0.1.17_aarch64.dmg`
+* **Windows (64-bit):** `Antigravity Switcher_0.1.17_x64-setup.exe`

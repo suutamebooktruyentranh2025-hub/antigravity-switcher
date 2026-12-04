@@ -676,16 +676,33 @@ export function App() {
             FREE <span>{counts.free_count}</span>
           </button>
         </div>
-        <select
-          className="toolbar-sort-select"
-          aria-label={t("sort_by")}
-          value={sort_mode}
-          onChange={(event) => setSortMode(event.target.value as SortMode)}
-        >
-          <option value="default">{t("sort_default")}</option>
-          <option value="quota_desc">{t("sort_quota_desc")}</option>
-          <option value="reset_asc">{t("sort_reset_asc")}</option>
-        </select>
+        <div className="toolbar-select-wrap">
+          <select
+            className="toolbar-sort-select"
+            aria-label={t("sort_by")}
+            value={sort_mode}
+            onChange={(event) => setSortMode(event.target.value as SortMode)}
+          >
+            <option value="default">{t("sort_default")}</option>
+            <option value="quota_desc">{t("sort_quota_desc")}</option>
+            <option value="reset_asc">{t("sort_reset_asc")}</option>
+          </select>
+          <svg
+            className="toolbar-select-chevron"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="m7 15 5 5 5-5" />
+            <path d="m7 9 5-5 5 5" />
+          </svg>
+        </div>
         <div className="segment view-mode-segment">
           <button
             className={view_mode === "grid" ? "segment-button active" : "segment-button"}

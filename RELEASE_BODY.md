@@ -1,28 +1,22 @@
-# Antigravity Switcher v0.1.14
+# Antigravity Switcher v0.1.15
 
-Phiên bản **v0.1.14** bổ sung Menu Tray thông minh, nhãn & bảo vệ tài khoản, **Chế độ An toàn (Safe Mode)** chống quét hạn mức, đánh thức scheduler tức thì, phím tắt nhanh, tự khởi động cùng hệ thống và hoàn thiện nhánh Windows.
+Phiên bản **v0.1.15** đồng bộ hoàn chỉnh chiều cao (`38px`) và giao diện đồng nhất theo theme cho dropdown sắp xếp trên thanh toolbar, tiếp nối các nâng cấp toàn diện từ **v0.1.14**.
 
 ---
 
-## UX & Menu Tray thông minh
+## Cải thiện giao diện Toolbar (v0.1.15)
 
-* **Menu bar & Tray:** Hiển thị `%` hạn mức thấp nhất (`5H` / `W`) ngay trên thanh menu macOS và tooltip; từng mục tài khoản hiển thị `[Nhãn] email (5H: %)`. Bổ sung nút **Làm mới hạn mức** ngay trong Tray và gửi thông báo chi tiết nếu chuyển từ Tray thất bại.
-* **Nhãn tài khoản & Sắp xếp:** Gắn nhãn tùy biến hoặc chọn nhanh (*Cá nhân*, *Công việc*, *Family*, *Dự phòng*), tìm kiếm theo cả email lẫn nhãn, và sắp xếp danh sách theo *Mặc định*, *Hạn mức cao → thấp* hoặc *Reset sớm nhất*.
+* **Đồng bộ chiều cao & giao diện Dropdown Sắp xếp:** Gỡ khung `<select>` mặc định của macOS, đồng bộ chiều cao `38px`, bo góc `12px` và icon mũi tên SVG theo màu theme cho toàn bộ control trên toolbar (ô tìm kiếm, `5H/Tuần`, bộ lọc gói, sắp xếp và chuyển dạng lưới/danh sách).
 
-## Chế độ An toàn (Safe Mode)
+## Tổng hợp nâng cấp chính (từ v0.1.14)
 
-* **Giãn nhịp `Làm mới tất cả`:** Khi bật Safe Mode (mặc định bật), áp dụng cooldown `60s` giữa các lượt làm mới toàn bộ và nghỉ `1.2s` giữa từng tài khoản để tránh burst request.
-* **Bảo vệ tài khoản & Cảnh báo đổi nhanh:** Hỗ trợ cờ **Được bảo vệ** cho tài khoản chính / Chủ Family (hỏi xác nhận khi chuyển vào hoặc rời khỏi), cảnh báo khi đổi tài khoản liên tiếp trong vòng `< 15 phút`, kèm thẻ lưu ý Điều khoản Dịch vụ & nút mở nhanh Google Account Permissions.
-
-## Độ ổn định, Tiện ích hệ thống & Windows
-
-* **Đánh thức Scheduler tức thì (`Condvar`):** Thay đổi chu kỳ kiểm tra (`10–120 phút`) hoặc bật/tắt tự động kiểm tra có hiệu lực ngay lập tức.
-* **Khởi động cùng hệ thống & Phím tắt:** Hỗ trợ Launch at Login (macOS `LaunchAgent` plist / Windows `HKCU\...\Run`) và phím tắt `⌘F` (Tìm), `⌘,` (Cài đặt), `⌘R` (Làm mới tài khoản hiện tại), `Esc` (Đóng hộp thoại).
-* **Hoàn thiện nhánh Windows & Refactor UI:** Bổ sung DPAPI token vault, quản lý tiến trình Windows (`tasklist` / `taskkill`) kèm `state.vscdb`, và tách gọn `App.tsx` thành 8 component độc lập.
+* **UX & Menu Tray thông minh:** Hiển thị `%` hạn mức thấp nhất (`5H`/`W`) trên thanh menu macOS và tooltip, hỗ trợ gắn nhãn & tìm theo nhãn, sắp xếp danh sách, nút **Làm mới hạn mức** ngay trong Tray và thông báo lỗi chi tiết khi chuyển từ Tray thất bại.
+* **Chế độ An toàn (Safe Mode):** Cooldown `60s` + giãn nhịp `1.2s/acc` cho *Làm mới tất cả*, cờ bảo vệ tài khoản chính / Chủ Family, cảnh báo đổi liên tiếp `< 15 phút` và thẻ lưu ý ToS.
+* **Độ ổn định, Phím tắt & Windows:** Đánh thức scheduler tức thì (`Condvar`), tách gọn component UI, Launch at Login, phím tắt (`⌘F`, `⌘,`, `⌘R`, `Esc`) và hoàn thiện nhánh Windows (DPAPI vault, `tasklist`/`taskkill`, `state.vscdb`).
 
 ---
 
 ## 📦 Tải về bản cài đặt (Download Installers)
 
-* **macOS (Apple Silicon M1/M2/M3/M4):** `Antigravity Switcher_0.1.14_aarch64.dmg`
-* **Windows (64-bit):** `Antigravity Switcher_0.1.14_x64-setup.exe`
+* **macOS (Apple Silicon M1/M2/M3/M4):** `Antigravity Switcher_0.1.15_aarch64.dmg`
+* **Windows (64-bit):** `Antigravity Switcher_0.1.15_x64-setup.exe`

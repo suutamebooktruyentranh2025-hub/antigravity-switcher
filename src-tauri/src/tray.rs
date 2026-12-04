@@ -13,6 +13,32 @@ const ACCOUNT_PREFIX: &str = "account:";
 
 static SWITCH_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static TRAY_APPLY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static LIVE_TRAY_MENU: OnceLock<Mutex<Option<LiveTrayMenu>>> = OnceLock::new();
+
+struct LiveTrayMenu {
+    locale: String,
+    pool_items: Vec<MenuItem<tauri::Wry>>,
+    refresh_item: MenuItem<tauri::Wry>,
+    account_ids: Vec<String>,
+    account_items: Vec<CheckMenuItem<tauri::Wry>>,
+}
+
+fn live_tray_menu() -> &'static Mutex<Option<LiveTrayMenu>> {
+    LIVE_TRAY_MENU.get_or_init(|| Mutex::new(None))
+}
+
+pub fn can_update_menu_in_place(
+    existing_locale: &str,
+    existing_pool_count: usize,
+    existing_account_ids: &[String],
+    next_locale: &str,
+    next_pool_count: usize,
+    next_account_ids: &[String],
+) -> bool {
+    existing_locale == next_locale
+        && existing_pool_count == next_pool_count
+        && existing_account_ids == next_account_ids
+}
 
 fn tray_apply_lock() -> &'static Mutex<()> {
     TRAY_APPLY_LOCK.get_or_init(|| Mutex::new(()))
@@ -81,7 +107,6 @@ pub fn install(app: &tauri::App) -> tauri::Result<()> {
                 button_state: MouseButtonState::Down,
                 ..
             } => {
-                refresh(tray.app_handle());
                 crate::scheduler::trigger_refresh_if_stale(tray.app_handle());
             }
             _ => {}
@@ -221,6 +246,45 @@ fn apply_menu(app: &AppHandle) -> Result<(), String> {
         now,
     );
     let copy = tray_copy(&locale);
+    let next_account_ids: Vec<String> = account_rows
+        .iter()
+        .map(|(account_id, ..)| account_id.clone())
+        .collect();
+
+    if let Ok(live_guard) = live_tray_menu().lock() {
+        if let Some(live) = live_guard.as_ref() {
+            if can_update_menu_in_place(
+                &live.locale,
+                live.pool_items.len(),
+                &live.account_ids,
+                &locale,
+                current_pools.len(),
+                &next_account_ids,
+            ) {
+                for (item, pool) in live.pool_items.iter().zip(current_pools.iter()) {
+                    let label = escape_menu_text(&format_pool_quota_line_at(pool, &locale, now));
+                    let _ = item.set_text(label);
+                }
+                let _ = live.refresh_item.set_enabled(current_account_id.is_some());
+                for (item, (account_id, email, label, quota, needs_relogin)) in
+                    live.account_items.iter().zip(account_rows.iter())
+                {
+                    let is_current = current_account_id.as_deref() == Some(account_id.as_str());
+                    let item_label = tray_account_label(
+                        email,
+                        label.as_deref(),
+                        quota,
+                        *needs_relogin,
+                        copy.relogin_suffix,
+                    );
+                    let _ = item.set_text(item_label);
+                    let _ = item.set_enabled(!needs_relogin);
+                    let _ = item.set_checked(is_current);
+                }
+                return Ok(());
+            }
+        }
+    }
 
     let mut pool_items = Vec::with_capacity(current_pools.len());
     for (idx, pool) in current_pools.iter().enumerate() {
@@ -292,6 +356,15 @@ fn apply_menu(app: &AppHandle) -> Result<(), String> {
     let menu = Menu::with_items(app, &menu_refs).map_err(|error| error.to_string())?;
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         tray.set_menu(Some(menu)).map_err(|error| error.to_string())?;
+    }
+    if let Ok(mut live_guard) = live_tray_menu().lock() {
+        *live_guard = Some(LiveTrayMenu {
+            locale,
+            pool_items,
+            refresh_item,
+            account_ids: next_account_ids,
+            account_items,
+        });
     }
     Ok(())
 }
@@ -500,21 +573,33 @@ pub fn format_tray_tooltip_at(
     }
 }
 
+fn min_percent_for<'a>(
+    rows: impl Iterator<Item = &'a crate::quota::QuotaRow>,
+    window: &str,
+) -> Option<i32> {
+    rows.filter(|row| !row.disabled && row.window == window)
+        .map(|row| row.percent_remaining)
+        .min()
+        .map(|pct| pct.clamp(0, 100))
+}
+
 pub fn quota_summary_from_rows(quota: &[crate::quota::QuotaRow]) -> Option<(&'static str, i32)> {
-    let min_5h = quota
-        .iter()
-        .filter(|row| !row.disabled && row.window == "5h")
-        .map(|row| row.percent_remaining)
-        .min();
-    if let Some(pct) = min_5h {
-        return Some(("5H", pct.clamp(0, 100)));
+    if let Some(pct) = min_percent_for(
+        quota.iter().filter(|row| infer_pool_name(row) == "Gemini"),
+        "5h",
+    ) {
+        return Some(("5H", pct));
     }
-    let min_weekly = quota
-        .iter()
-        .filter(|row| !row.disabled && row.window == "weekly")
-        .map(|row| row.percent_remaining)
-        .min();
-    min_weekly.map(|pct| ("W", pct.clamp(0, 100)))
+    if let Some(pct) = min_percent_for(
+        quota.iter().filter(|row| infer_pool_name(row) == "Gemini"),
+        "weekly",
+    ) {
+        return Some(("W", pct));
+    }
+    if let Some(pct) = min_percent_for(quota.iter(), "5h") {
+        return Some(("5H", pct));
+    }
+    min_percent_for(quota.iter(), "weekly").map(|pct| ("W", pct))
 }
 
 pub fn tray_account_label(
@@ -579,6 +664,7 @@ pub fn refresh_tooltip(app: &AppHandle) {
         .map(|record| pool_quota_snapshots(&record.quota))
         .unwrap_or_default();
     drop(store);
+    let now = chrono::Utc::now();
     update_tray_status_summary(
         app,
         current_warning,
@@ -586,8 +672,18 @@ pub fn refresh_tooltip(app: &AppHandle) {
         &current_pools,
         current_summary,
         &locale,
-        chrono::Utc::now(),
+        now,
     );
+    if let Ok(live_guard) = live_tray_menu().lock() {
+        if let Some(live) = live_guard.as_ref() {
+            if live.locale == locale && live.pool_items.len() == current_pools.len() {
+                for (item, pool) in live.pool_items.iter().zip(current_pools.iter()) {
+                    let label = escape_menu_text(&format_pool_quota_line_at(pool, &locale, now));
+                    let _ = item.set_text(label);
+                }
+            }
+        }
+    }
 }
 
 fn update_tray_status_summary(
@@ -655,9 +751,10 @@ fn update_tray_icon_state_with_locale(app: &AppHandle, warning: Option<WarningRe
 #[cfg(test)]
 mod tests {
     use super::{
-        escape_menu_text, extract_error_message, format_pool_quota_line_at,
-        format_reset_countdown_at, format_tray_tooltip_at, pool_quota_snapshots,
-        quota_summary_from_rows, tray_account_label, tray_copy, PoolQuotaSnapshot,
+        can_update_menu_in_place, escape_menu_text, extract_error_message,
+        format_pool_quota_line_at, format_reset_countdown_at, format_tray_tooltip_at,
+        pool_quota_snapshots, quota_summary_from_rows, tray_account_label, tray_copy,
+        PoolQuotaSnapshot,
     };
     use crate::quota::QuotaRow;
 
@@ -880,6 +977,85 @@ mod tests {
             tooltip_en,
             "Antigravity Switcher — ada@example.com\nGemini\n  5H: 59% · Resets in 2h 46m\n  Week: 88% · Resets in 5d 19h\nClaude & GPT\n  5H: 100%\n  Week: 100%"
         );
+    }
+
+    #[test]
+    fn quota_summary_prioritizes_gemini_over_lower_claude_and_falls_back_when_absent() {
+        let mixed_5h = vec![
+            QuotaRow {
+                model_name: "Claude Opus 5.5".into(),
+                window: "5h".into(),
+                percent_remaining: 15,
+                reset_at: String::new(),
+                pool_group: Some("Claude & GPT".into()),
+                is_primary: true,
+                disabled: false,
+            },
+            QuotaRow {
+                model_name: "Gemini 4 Neon".into(),
+                window: "5h".into(),
+                percent_remaining: 75,
+                reset_at: String::new(),
+                pool_group: Some("Gemini".into()),
+                is_primary: true,
+                disabled: false,
+            },
+        ];
+        assert_eq!(quota_summary_from_rows(&mixed_5h), Some(("5H", 75)));
+
+        let gemini_weekly_claude_5h = vec![
+            QuotaRow {
+                model_name: "Claude Opus 5.5".into(),
+                window: "5h".into(),
+                percent_remaining: 20,
+                reset_at: String::new(),
+                pool_group: Some("Claude & GPT".into()),
+                is_primary: true,
+                disabled: false,
+            },
+            QuotaRow {
+                model_name: "Gemini 4 Carbon".into(),
+                window: "weekly".into(),
+                percent_remaining: 88,
+                reset_at: String::new(),
+                pool_group: Some("Gemini".into()),
+                is_primary: true,
+                disabled: false,
+            },
+        ];
+        assert_eq!(quota_summary_from_rows(&gemini_weekly_claude_5h), Some(("W", 88)));
+
+        let claude_only = vec![
+            QuotaRow {
+                model_name: "Gemini 4 Neon".into(),
+                window: "5h".into(),
+                percent_remaining: 0,
+                reset_at: String::new(),
+                pool_group: Some("Gemini".into()),
+                is_primary: false,
+                disabled: true,
+            },
+            QuotaRow {
+                model_name: "Claude Opus 5.5".into(),
+                window: "5h".into(),
+                percent_remaining: 30,
+                reset_at: String::new(),
+                pool_group: Some("Claude & GPT".into()),
+                is_primary: true,
+                disabled: false,
+            },
+        ];
+        assert_eq!(quota_summary_from_rows(&claude_only), Some(("5H", 30)));
+    }
+
+    #[test]
+    fn in_place_menu_update_matches_only_when_structure_unchanged() {
+        let ids = vec!["a".to_string(), "b".to_string()];
+        assert!(can_update_menu_in_place("vi", 2, &ids, "vi", 2, &ids));
+        assert!(!can_update_menu_in_place("vi", 2, &ids, "en", 2, &ids));
+        assert!(!can_update_menu_in_place("vi", 2, &ids, "vi", 1, &ids));
+        let reordered = vec!["b".to_string(), "a".to_string()];
+        assert!(!can_update_menu_in_place("vi", 2, &ids, "vi", 2, &reordered));
     }
 }
 

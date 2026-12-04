@@ -33,7 +33,7 @@ Có sẵn bản cài đặt cho **macOS** (DMG) và **Windows** (EXE). Tự đ�
 
 ## Cài từ file DMG (macOS)
 
-File cài có dạng `Antigravity Switcher_0.1.17_aarch64.dmg` trên máy Apple Silicon, hoặc `Antigravity Switcher_0.1.17_x86_64.dmg` trên máy Intel.
+File cài có dạng `Antigravity Switcher_0.1.18_aarch64.dmg` trên máy Apple Silicon, hoặc `Antigravity Switcher_0.1.18_x86_64.dmg` trên máy Intel.
 
 1. Tải và mở file `.dmg`.
 2. Kéo **Antigravity Switcher** vào thư mục **Applications**.
@@ -52,7 +52,7 @@ sudo xattr -rd com.apple.quarantine "/Applications/Antigravity Switcher.app"
 
 ## Cài từ file EXE (Windows)
 
-File cài có dạng `Antigravity Switcher_0.1.17_x64-setup.exe`.
+File cài có dạng `Antigravity Switcher_0.1.18_x64-setup.exe`.
 
 1. Chạy file `setup.exe`.
 2. Nếu Windows SmartScreen hiện cảnh báo, chọn **More info** → **Run anyway**.
